@@ -29,10 +29,24 @@ def check(endpoint):
         command.value='ACK_TEST';panel.querySelector('.serial-send').click();
         command.value='PREQUEUED';panel.querySelector('.serial-send').click();
         await wait(()=>command.disabled&&panel.querySelector('.serial-status').textContent.includes('继续接收'));
+        // 待确认期间仍可发起控制权切换。
+        const toggle=panel.querySelector('.serial-control-toggle');
+        if(toggle.disabled)throw Error('待确认期间交还/接管按钮被禁用，锁存无法自解');
+        let controlSent=false;const base=callWS;
+        callWS=async(type,args,...rest)=>{
+          if(type==='extension-tool'&&args.tool==='serial'&&args.action==='control'){
+            controlSent=true;return {success:false,output:'拦截的控制请求'};
+          }
+          return base(type,args,...rest);
+        };
+        toggle.click();
+        await wait(()=>controlSent);
+        callWS=base;
         // 待确认期间的尝试必须被丢弃，不能在回执恢复后补发。
         command.value='OLD_QUEUED';panel.querySelector('.serial-send').onclick();
         await wait(()=>text().includes('ACK_TEST'));
-        await wait(()=>!command.disabled);
+        // 解除待确认后输入与「交还/接管」按钮必须一起恢复可点，不能只恢复输入框。
+        await wait(()=>!command.disabled && !panel.querySelector('.serial-control-toggle').disabled);
         command.value='AFTER_ACK';panel.querySelector('.serial-send').click();
         await wait(()=>text().includes('AFTER_ACK'));
         await delay(100);
@@ -41,4 +55,4 @@ def check(endpoint):
       } finally {callWS=original;}
     })()""")
     assert result['ok'],result
-    print('  [PASS] 实际Edge未知结果继续接收/输入暂停；明确迟到回执恢复新输入，旧输入未重发')
+    print('  [PASS] 实际Edge未知结果继续接收/输入暂停且可切换控制权；迟到回执恢复输入，旧输入未重发')

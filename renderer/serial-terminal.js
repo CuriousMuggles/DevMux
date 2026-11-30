@@ -165,25 +165,22 @@
     function pauseInput(message) {
       if (!pendingReceipt) { inputEpoch++; queueBytes = 0; }
       pendingReceipt = true; status.textContent = message;
-      term.options.disableStdin = true; command.disabled = true;
-      for (const button of panel.querySelectorAll('.serial-control-toggle,.serial-send')) button.disabled = true;
+      applyInputState();
     }
     function snapshot(data, force = false) {
       if ((data.controlRevision || 0) < controlRevision) return;
       controlRevision = data.controlRevision || 0;
       lastState = data; generation = data.generation; updateConnectionConfig(data);
       if (transferUI) transferUI.snapshot(data);
+      updateControlToggle(data);
       if (data.inputUncertain) {
         pauseInput('发送结果待确认，继续接收输出；不会重发，请等待回执或关闭后重开'); return;
       }
       if (pendingReceipt) {
         if (data.serialStreamProtocol !== 1 || data.inputUncertain !== false) return;
         pendingReceipt = false; force = true;
-        term.options.disableStdin = false; command.disabled = false;
-        for (const button of panel.querySelectorAll('.serial-control-toggle,.serial-send')) button.disabled = false;
       }
       const signature = JSON.stringify([data.state, data.error, data.writable, data.controller, data.shared, controlRevision]);
-      updateControlToggle(data);
       if (force || signature !== statusSignature) {
         statusSignature = signature;
         status.textContent = `${data.state === 'running' ? '已连接' : data.error || '已断开'} · ${data.writable ? 'GUI 持有输入权' : data.controller === 'agent' ? 'Agent 持有输入权，GUI 输入可接管' : '可申请输入权'}${data.shared ? ' · 共用连接' : ''}${!target.local && opened.serialStreamProtocol !== 1 ? ' · 旧版从机，升级后可使用快速收发' : ''}${!pacingSupported ? ' · 旧版从机不支持字符间隔' : ''}`;
@@ -201,10 +198,11 @@
       controlToggle.classList.toggle('serial-control-available', !ownsInput);
     }
     function applyInputState() {
-      const blocked = failed || reconnecting || pendingReceipt || transferBusy || configBusy;
+      const controlBlocked = failed || reconnecting || transferBusy || configBusy;
+      const blocked = controlBlocked || pendingReceipt;
       term.options.disableStdin = blocked; command.disabled = blocked;
       for (const button of panel.querySelectorAll('.serial-send,.serial-shortcuts')) button.disabled = blocked;
-      controlToggle.disabled = blocked;
+      controlToggle.disabled = controlBlocked;
       const capable = target.local || lastState.serialConfigProtocol === 1;
       configApply.disabled = blocked || !capable || !lastState.writable || !!lastState.shared;
       for (const input of Object.values(configInputs)) input.disabled = blocked || !capable;
@@ -222,8 +220,6 @@
     function fail(message) {
       failed = true; clearTimeout(pollTimer); clearTimeout(reconcileTimer); status.textContent = message;
       transferUI?.stop(); recording.stop().catch(() => {}); applyInputState();
-      term.options.disableStdin = true; command.disabled = true;
-      for (const button of panel.querySelectorAll('.serial-control-toggle,.serial-send')) button.disabled = true;
     }
     const connectionChanged = event => {
       if (alive && !event.detail.connected) {
@@ -447,13 +443,14 @@
         transferBusy = busy; applyInputState();
       }, transferId => callWS('serial-xmodem-save', {target: target.target, sessionId, transferId}, 600000), () => transferWindow.show());
     controlToggle.onclick = () => enqueue(async () => {
+      if (controlToggle.disabled) return;
       const operation = lastState.writable ? 'release' : 'take';
       const result = await request('control', {operation, generation});
       if (!alive) return;
       if (result.success) snapshot(result.data, true);
       else if (result.operationUncertain) pauseInput('控制结果待确认，继续接收输出；不会重发');
       else status.textContent = result.output || '控制权切换失败，旧输入未发送';
-    });
+    }, false);
     format.onchange = encoding.onchange = () => { decoder = new TextDecoder(encoding.value); term.clear(); };
     function resize() { if (alive && host.clientWidth && host.clientHeight) fit.fit(); }
     const observer = new ResizeObserver(resize); observer.observe(host);

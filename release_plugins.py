@@ -1,12 +1,31 @@
 """Build all official plugin packages: python release_plugins.py [dist-directory]."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import zipfile
 
 from plugin_catalog import OFFICIAL_PLUGINS
 from plugin_pack import pack
+
+
+def _reuse_mijia_package(source, manifest, target, existing):
+    # 共享 SDK 已更新时仍可复用已构建的相同米家版本。校验插件自身源码和清单。
+    with zipfile.ZipFile(existing) as archive:
+        if json.loads(archive.read('manifest.json')) != manifest:
+            raise ValueError('复用的米家插件包与当前清单不一致')
+        members = {path.relative_to(source).as_posix(): path for path in source.rglob('*')
+                   if path.is_file() and not any(part.startswith('.') or part == '__pycache__'
+                                                 for part in path.relative_to(source).parts)}
+        if set(archive.namelist()) != set(members) or any(
+                archive.read(name) != path.read_bytes() for name, path in members.items()
+                if name not in ('manifest.json', manifest.get('frontend'))):
+            raise ValueError('复用的米家插件包与当前源码不一致')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(existing, target)
+    return target
 
 
 def build_official_plugins(dist_directory):
@@ -19,7 +38,10 @@ def build_official_plugins(dist_directory):
         version = manifest['version']
         if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_' for c in version):
             raise ValueError('Invalid plugin version: ' + version)
-        packages.append(pack(source, output / f'{identifier}-{version}.dmp'))
+        target = output / f'{identifier}-{version}.dmp'
+        existing = os.environ.get('DEVMUX_MIJIA_RELEASE_PACKAGE') if identifier == 'mijia' else None
+        packages.append(_reuse_mijia_package(source, manifest, target, existing)
+                        if existing else pack(source, target))
     return packages
 
 

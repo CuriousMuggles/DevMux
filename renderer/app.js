@@ -1,6 +1,8 @@
 import { $, $$, base64ToUint8Array, state, terminalDecoders } from './core.js';
+import { isCompactEnabled, loadUiState } from './ui-state.js';
 import { callWS, callWSDefault, connectWS, pendingReqs, sendWS, setWs, ws } from './net.js';
 import { errorDedupeKey, rejectDedupeKey, showToast } from './notify.js';
+import { initCommandPalette } from './command-palette.js';
 import {
   closeRelayConfigDialog,
   closeRelayConfirmDialog,
@@ -32,12 +34,19 @@ import {
   initHighlight,
   initLayoutButtons,
   initSettings,
+  initBroadcastDialog,
   initTerminalFind,
   initTopTabs,
   refreshAllTerminals,
+  openBroadcastDialog,
+  openToolDialog,
+  openToolPopover,
   selectActiveDevice,
   setLayout,
+  setToolResult,
+  syncCmdVisibility,
   syncTerminalControls,
+  toggleCmdInput,
   terminalPanelKeys,
   updateDeviceTabs,
   updateLayoutStatus,
@@ -194,12 +203,25 @@ function onWsOpen() {
 }
 
 function init() {
+  // D-3：恢复 layout / fontSize（旧值缺失或损坏时自动回落默认，不抛异常）。
+  // D-4：把 DEVMUX_UI_COMPACT 开关解析成布尔值挂在 state 上，供阶段 5 的紧凑交互判定；
+  //      未设置 / 非法值一律回落启用（与 ui-state.js 的判定保持一致）。
+  const persisted = loadUiState();
+  state.layout = persisted.layout;
+  state.fontSize = persisted.fontSize;
+  state.uiCompact = isCompactEnabled(
+    typeof UI_COMPACT !== 'undefined' ? UI_COMPACT : undefined,
+  );
+  document.body.classList.toggle('ui-compact', state.uiCompact);
+
   initDragResize();
   initHighlight();
   initTopTabs();
   initTerminalFind();
   initLayoutButtons();
   initSettings();
+  initCommandPalette();
+  initBroadcastDialog();
   initRelay();
   initDeviceRefresh();
   connectWS({ onOpen: onWsOpen, onMessage: handleWSMessage });
@@ -242,6 +264,9 @@ Object.assign(window, {
   // 终端面板与文件操作
   createTerminalPanel, updateTerminalPanels, syncTerminalControls,
   dismissTerminal, handleWSMessage,
+  // 阶段 5：紧凑交互入口（广播输入 / 工具容器 / 命令行显隐）。
+  openBroadcastDialog, openToolDialog, openToolPopover, setToolResult,
+  toggleCmdInput, syncCmdVisibility,
   // 设备 key 计算：e2e 白盒脚本（tests/test_terminal_windows.py）在页面上下文
   // 按全局名取它构造 devices-updated 的 knownKeys；生产代码请 import。
   _deviceKey,

@@ -65,3 +65,5 @@ serial-ui-*/
 e2e-*/
 # agent CLI 能力查询留下的请求文件（cap-*.json / cmd-ports.json）
 .scratch/
+# 回滚快照（--snapshot-legacy 生成）：内容是改造前的整份 CSS，随源码漂移，不入库
+renderer/tokens.legacy.json

@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 
 SDK_ROOT = Path(__file__).resolve().parent / 'plugin_sdk'
+TOKEN_RULE = re.compile(r':root\{[^{}]*\}')
+TOKEN_NAME = re.compile(r'(--[a-z0-9-]+)\s*:')
 
 
 def local_path(root, name):
@@ -17,10 +19,34 @@ def local_path(root, name):
     return path
 
 
+def token_style():
+    """SDK 里那一段 token `:root{...}`：值已展开为字面量，可单独塞进任意页面。
+
+    插件页在独立 iframe 中运行，`:root` 不会从主窗口继承。页面引了
+    `devmux:ui.css` 时它自带这段；没引的（只写自己的 CSS、却用了
+    `var(--bg-panel)` 这类变量）由编译期兜底注入，避免整页失去主题。
+    """
+    css = (SDK_ROOT / 'ui.css').read_text(encoding='utf-8-sig')
+    rule = TOKEN_RULE.search(css)
+    if not rule:
+        raise ValueError('plugin_sdk/ui.css 缺少 token 块，请先运行 py tools/frontend_tokens.py --generate')
+    return rule.group(0)
+
+
+def token_names():
+    """对外契约：SDK 提供的变量名清单，供测试与文档比对。"""
+    return tuple(TOKEN_NAME.findall(token_style()))
+
+
 def build_frontend(root, entry):
     root = Path(root).resolve()
     page = local_path(root, entry)
+    page_text = page.read_text(encoding='utf-8-sig')
+    # 页面自己引了 SDK 样式表就自带 token；否则在 <head> 开头补一段，
+    # 位置放在插件自有样式之前，插件若要改主题仍可后写覆盖。
+    injected = '' if 'devmux:ui.css' in page_text else token_style()
     output = []
+    state = {'tokens': not injected}
 
     def resource(name, suffix):
         if name.startswith('devmux:'):
@@ -61,6 +87,9 @@ def build_frontend(root, entry):
                         if values.get(key) and not values[key].startswith('data:'):
                             raise ValueError('媒体资源请使用内联 data URL')
                 output.append(self.get_starttag_text())
+            if tag in ('head', 'body') and not state['tokens']:
+                output.append('<style>' + injected + '</style>')
+                state['tokens'] = True
 
         def handle_endtag(self, tag):
             if tag == 'script' and self.script_depth:
@@ -87,8 +116,11 @@ def build_frontend(root, entry):
         def handle_comment(self, data):
             output.append('<!--' + data + '-->')
 
-    Compiler(convert_charrefs=False).feed(page.read_text(encoding='utf-8-sig'))
+    Compiler(convert_charrefs=False).feed(page_text)
     html = ''.join(output)
+    if not state['tokens']:
+        # 连 <head>/<body> 都没有的极简页面：直接前置，仍然先于页面自有样式。
+        html = '<style>' + injected + '</style>' + html
     if len(html.encode('utf-8')) > 4 * 1024 * 1024:
         raise ValueError('插件界面超过 4 MiB，请精简资源')
     return html

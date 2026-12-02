@@ -30,7 +30,7 @@ def check(endpoint):
             command('Input.dispatchMouseEvent',dict(type='mouseReleased',x=x+dx,y=y+dy,button='left',clickCount=1))
         command('Emulation.setDeviceMetricsOverride',dict(width=1280,height=980,deviceScaleFactor=1,mobile=False))
         keys=evaluate(r"""(async()=>{
-          window.twWait=async fn=>{for(let n=0;n<400;n++){if(fn())return;await new Promise(r=>setTimeout(r,25));}throw Error('统一终端等待超时');};
+          window.twWait=async fn=>{for(let n=0;n<400;n++){if(fn())return;await new Promise(r=>setTimeout(r,25));}throw Error('统一终端等待超时: '+document.getElementById('serial-context')?.textContent+' / '+document.getElementById('serial-select-status')?.textContent);};
           document.getElementById('window-serial').click();await twWait(()=>!document.getElementById('serial-open').disabled);
           document.getElementById('serial-port').value='COM3';document.getElementById('serial-open').click();await twWait(()=>SerialIntegration.windows.size===1);
           document.getElementById('window-powershell').click();await twWait(()=>!document.getElementById('powershell-open').disabled);
@@ -46,7 +46,7 @@ def check(endpoint):
         })()""")
         root_bounds=command('Browser.getWindowForTarget',{})['bounds']
         for index,key in enumerate(keys):
-            header=evaluate("(()=>{const r=state.terminals["+json.dumps(key)+"].header.getBoundingClientRect();return {x:r.x+110,y:r.y+14};})()")
+            header=evaluate("(()=>{const title=state.terminals["+json.dumps(key)+"].header.querySelector('.header-title');const r=title.getBoundingClientRect();const x=r.x+r.width/2,y=r.y+r.height/2;const hit=document.elementFromPoint(x,y);if(!title.contains(hit))throw Error('标题栏被遮挡: '+hit?.outerHTML.slice(0,180));return {x,y};})()")
             drag(header['x'],header['y'],160,90)
             evaluate("(async()=>{await twWait(()=>state.terminals["+json.dumps(key)+"].windowManager.windowId);return true;})()")
             identifier=evaluate("state.terminals["+json.dumps(key)+"].windowManager.windowId")
@@ -57,6 +57,7 @@ def check(endpoint):
             assert target,'未打开独立浏览器窗口'
             child=command('Target.attachToTarget',dict(targetId=target['targetId'],flatten=True))['sessionId']
             evaluate("(async()=>{for(let n=0;n<300;n++){if(document.querySelector('.xterm-helper-textarea')&&document.getElementById('desktop-message').hidden)return true;await new Promise(r=>setTimeout(r,20));}throw Error('子窗接入超时');})()",child)
+            assert evaluate("document.getElementById('desktop-host').classList.contains('ui-compact')", child) == evaluate("state.uiCompact"), '独立窗口紧凑态未同步'
             window=command('Browser.getWindowForTarget',dict(targetId=target['targetId']))
             root_window=command('Browser.getWindowForTarget',{})
             assert window['windowId']!=root_window['windowId'],'终端仍在主浏览器窗口内'
@@ -64,6 +65,53 @@ def check(endpoint):
             command('Browser.setWindowBounds',dict(windowId=window['windowId'],bounds=dict(left=left,top=50,width=720,height=620)))
             bounds=command('Browser.getWindowBounds',dict(windowId=window['windowId']))['bounds']
             assert bounds['left']>=left-2 and bounds['width']<=740,'独立窗口位置/尺寸仍受主应用限制'
+            if index == 0:
+                assert evaluate(r'''(async()=>{
+                  const wait = async fn => {
+                    for (let i=0;i<200;i++) {
+                      if (fn()) return;
+                      await new Promise(resolve=>setTimeout(resolve,20));
+                    }
+                    throw Error('独立窗口上传菜单未同步');
+                  };
+                  const pick = selector => document.querySelector(selector);
+                  const clipboard = navigator.clipboard;
+                  const previousRead = clipboard.readText;
+                  const previousSelection = Terminal.prototype.getSelection;
+                  const previousPaste = Terminal.prototype.paste;
+                  const text = 'mirror-paste-probe';
+                  const pasted = [];
+                  const rightClick = ctrlKey => pick('.terminal-xterm').dispatchEvent(
+                    new MouseEvent('contextmenu', {bubbles:true, ctrlKey, clientX:20, clientY:45}));
+                  try {
+                    clipboard.readText = async () => text;
+                    Terminal.prototype.getSelection = () => text;
+                    Terminal.prototype.paste = value => pasted.push(value);
+                    rightClick(true);
+                    await new Promise(resolve=>setTimeout(resolve,80));
+                    if (pasted.length) throw Error('独立终端 Ctrl+右键误发选区');
+                    rightClick(false);
+                    await wait(()=>pick('[data-menu-id="paste"]')?.disabled === false);
+                    pick('[data-menu-id="paste"]').click();
+                    await wait(()=>pasted.length === 1 && pasted[0] === text);
+                  } finally {
+                    clipboard.readText = previousRead;
+                    Terminal.prototype.getSelection = previousSelection;
+                    Terminal.prototype.paste = previousPaste;
+                  }
+                  pick('.file-op-btn.upload').click();
+                  await wait(()=>pick('.fo-browse-local').getBoundingClientRect().width > 0);
+                  pick('.fo-browse-local').click();
+                  const choices = [...document.querySelectorAll('.fo-local-picker-menu button')];
+                  await wait(()=>choices[0].getBoundingClientRect().width > 0);
+                  const hits = choices.map(button => {
+                    const box = button.getBoundingClientRect();
+                    return document.elementFromPoint(box.x+box.width/2, box.y+box.height/2) === button;
+                  });
+                  pick('.fo-close').click();
+                  await wait(()=>pick('.fo-browse-local').getBoundingClientRect().width === 0);
+                  return choices.length === 2 && hits.every(Boolean);
+                })()''', child), '独立终端的上传菜单应完整可点'
             value=['echo NATIVE_ADB\r',"[Console]::WriteLine('NATIVE_PS_'+(8+1))\r",'NATIVE_SERIAL\r'][index]
             evaluate("(()=>{window.focusProbe=document.querySelector('.xterm-helper-textarea');window.focusProbeRemoved=0;new MutationObserver(records=>{for(const r of records)for(const n of r.removedNodes)if(n===focusProbe||n.contains?.(focusProbe))focusProbeRemoved++;}).observe(document.getElementById('desktop-host'),{subtree:true,childList:true});focusProbe.focus();})()",child)
             # 按真实用户逐键输入，不能一次派发整行后掩盖状态同步导致的焦点丢失。

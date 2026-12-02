@@ -16,6 +16,25 @@ from db_flash import RealExecutor, DBFlashService, SPECS
 
 
 class ProcessTests(unittest.TestCase):
+    def test_bootrom_candidates_identify_one_board_across_pids(self):
+        from db_download_host import _unique_device_finder
+        from types import SimpleNamespace
+
+        a = SimpleNamespace(idProduct=0x6135)
+        b = SimpleNamespace(idProduct=0x7734)
+        devices = [b]
+        def find(*, idVendor, idProduct, find_all):
+            self.assertEqual(idVendor, 0x3902)
+            self.assertTrue(find_all)
+            return (device for device in devices if device.idProduct == idProduct)
+
+        check = _unique_device_finder(find, ['-u', '0x6135,0x7734'])
+        self.assertIsNone(check(idVendor=0x3902, idProduct=0x6135))
+        self.assertIs(check(idVendor=0x3902, idProduct=0x7734), b)
+        devices.append(a)
+        with self.assertRaises(SystemExit):
+            check(idVendor=0x3902, idProduct=0x6135)
+
     def setUp(self):
         runtime = ROOT / '.agent-runtime/db-flash'
         runtime.mkdir(parents=True, exist_ok=True)

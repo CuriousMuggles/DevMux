@@ -58,6 +58,23 @@ class FlashTests(unittest.TestCase):
             'flash-boot', 'flash-rootfs', 'flash-system', 'erase-data', 'reboot'])
         self.assertNotIn('flash-data', ids)
 
+    def test_vendor_spl_usb_pid_list_is_used_for_single_boot_flash(self):
+        shell = '# unrelated or commented lines must not affect SPL\n' + (
+            '# cmd python scripts/download_image.py -i images/spl/spl_im_signed.img '
+            '-m bootrom_download -d 0 -p 2 -v 0x3902 -u 0x1234\n'
+            'cmd python scripts/download_image.py -i images/spl/spl_im_signed.img '
+            '-m bootrom_download -d 0 -p 2 -v 0x3902 -u 0x6135,0x7734\n'
+            'cmd python scripts/download_image.py -i images/u-boot/u-boot.bin '
+            '-m bootrom_download -d 0 -v 0x3902 -u 0x7634\n'
+        )
+        self.before['flash_all.sh'] = shell.encode('utf-8')
+        (self.root / 'flash_all.sh').write_bytes(self.before['flash_all.sh'])
+        plan = build_plan({**self.args, 'selected':['boot'], 'options':{'prepare':True}})
+        self.assertEqual([step['id'] for step in plan['steps']],
+                         ['prepare-spl', 'prepare-uboot', 'verify-mode', 'flash-boot'])
+        self.assertEqual(plan['steps'][0]['argv'][-2:], ('-u', '0x6135,0x7734'))
+        self.assertEqual(plan['steps'][1]['argv'][-2:], ('-u', '0x7634'))
+
     def test_single_external_direct_path(self):
         file = self.image('p500_system_新版.img')
         args = {**self.args, 'files': [file], 'serial': 'TEST-SERIAL'}

@@ -113,14 +113,13 @@ class DesktopTerminals:
             key, title = msg.get('key'), msg.get('title')
             if not isinstance(key, str) or not key or len(key)>256 or not isinstance(title,str) or len(title)>512:
                 raise ValueError('终端标识或标题无效')
-            remote_page=None
+            remote_node=None
             plugin_target=msg.get('target','computer:local')
             if msg.get('view')=='plugin' and plugin_target!='computer:local':
                 if not key.startswith('plugin:'):raise ValueError('插件窗口标识无效')
                 target=self.manager.agent.resolve(plugin_target,'computer')
                 if target['local']:raise ValueError('远程插件目标无效')
-                from remote_plugins import frontend
-                remote_page=await self.manager._run_blocking(frontend,self.manager.plugins,self.manager.relay,target['nodeId'],key.removeprefix('plugin:'))
+                remote_node=target['nodeId']
             with self.lock:
                 if len(self.records)>=16:raise ValueError('独立终端窗口已达16个上限')
                 if any(r['owner'] is ws and r['key']==key and r.get('plugin_target','computer:local')==plugin_target for r in self.records.values()):
@@ -135,15 +134,17 @@ class DesktopTerminals:
                     if not key.startswith('plugin:'):
                         raise ValueError('插件窗口标识无效')
                     plugin_id=key.removeprefix('plugin:')
-                    installed=remote_page or next((p for p in self.manager.plugins.dispatch('list',{}) if p['id']==plugin_id and p['enabled']),None)
-                    if installed is None:raise ValueError('插件未启用')
-                    plugin_tool=installed.get('tool',plugin_id)
+                    if remote_node is None:
+                        installed=next((p for p in self.manager.plugins.dispatch('list',{}) if p['id']==plugin_id and p['enabled']),None)
+                        if installed is None:raise ValueError('插件未启用')
+                        plugin_tool=installed.get('tool',plugin_id)
                 page = 'desktop-plugin.html' if view == 'plugin' else 'desktop-terminal.html'
                 url=f'http://127.0.0.1:{self.port}/{page}#{identifier}:{token}'
                 record=dict(id=identifier,key=key,plugin_target=msg.get('target','computer:local'),view=view,plugin_id=plugin_id,plugin_tool=plugin_tool,owner=ws,child=None,token=token,bound=False,native=None,maximized=False,
                     queue=deque(),queuedBytes=0,available=asyncio.Event(),sender=None,resync=False)
-                record['remote_page']=remote_page
-                if view=='plugin':record['plugin_permissions']=installed.get('permissions',['pick-file','pick-directory'])
+                record['remote_node']=remote_node
+                if view=='plugin' and remote_node is None:
+                    record['plugin_permissions']=installed.get('permissions',['pick-file','pick-directory'])
                 self.records[identifier]=record
             try:
                 if self.webview:
@@ -232,6 +233,25 @@ class DesktopTerminals:
         except Exception as error:
             await reply({'success':False,'output':str(error)})
 
+    async def load_plugin_page(self, record, child):
+        plugin_id = record['plugin_id']
+        if record['remote_node'] is not None:
+            from remote_plugins import frontend
+            page = await self.manager._run_blocking(
+                frontend, self.manager.plugins, self.manager.relay, record['remote_node'], plugin_id)
+            record['remote_page'] = page
+            record['plugin_tool'] = page.get('tool', plugin_id)
+            record['plugin_permissions'] = page.get('permissions', ['pick-file', 'pick-directory'])
+        else:
+            page = await self.manager._run_blocking(self.manager.plugins.dispatch, 'page', {'id':plugin_id})
+        initial = json.dumps(record['plugin_target']).replace('<', '\\u003c')
+        script = '<script>window.DevMuxInitialTarget=' + initial + ';</script>'
+        html, replacements = re.subn(r'<!doctype\s+html\s*>', lambda match: match.group() + script,
+                                    page['html'], count=1, flags=re.I)
+        if self.records.get(record['id']) is record:
+            await self.manager._send(child, dict(type='desktop-terminal-view',
+                payload={'kind':'plugin-page', 'html':html if replacements else script + html}))
+
     async def child_handler(self, ws):
         record=None
         try:
@@ -245,12 +265,14 @@ class DesktopTerminals:
                     raise PermissionError('子窗能力标识无效或已使用')
                 record['child']=ws
                 record['sender']=asyncio.create_task(self.output_loop(record,ws))
+            plugin_ready = False
             if record.get('view') == 'plugin':
-                page={'html':record['remote_page']['html']} if record.get('remote_page') else await self.manager._run_blocking(self.manager.plugins.dispatch,'page',{'id':record['plugin_id']})
-                initial=json.dumps(record.get('plugin_target','computer:local')).replace('<','\\u003c')
-                script='<script>window.DevMuxInitialTarget='+initial+';</script>'
-                page['html']=re.sub(r'<!doctype\s+html\s*>',lambda match:match.group()+script,page['html'],count=1,flags=re.I) if re.search(r'<!doctype\s+html\s*>',page['html'],re.I) else script+page['html']
-                await self.manager._send(ws,dict(type='desktop-terminal-view',payload={'kind':'plugin-page',**page}))
+                try:
+                    await self.load_plugin_page(record, ws)
+                    plugin_ready = True
+                except Exception as error:
+                    await self.manager._send(ws, dict(type='desktop-terminal-view',
+                        payload={'kind':'plugin-error','message':str(error) or '插件页面加载失败'}))
             if record['bound']:await self.notify(record,'desktop-terminal-ready')
             async for raw in ws:
                 msg=json.loads(raw)
@@ -260,7 +282,8 @@ class DesktopTerminals:
                     if not isinstance(payload,dict) or len(json.dumps(payload))>self.event_limit(record,payload):
                         raise ValueError('子窗输入消息无效')
                     if record.get('view') == 'plugin':
-                        await self.plugin_request(record,ws,payload)
+                        if plugin_ready:
+                            await self.plugin_request(record,ws,payload)
                     else:
                         await self.notify(record,'desktop-terminal-event',payload=payload)
                 elif msg.get('type')=='desktop-terminal-action':

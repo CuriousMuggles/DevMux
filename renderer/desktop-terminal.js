@@ -1,4 +1,7 @@
 // 独立视图仅代理原会话的显示和UI事件，不能新开后台会话。
+import { pasteGuard } from './terminal-menu-core.js';
+import { positionUploadPicker, serialToolbarMenuItems, showTerminalContextMenu } from './terminal-context-menu.js';
+
 (() => {
   const [windowId,token]=location.hash.slice(1).split(':');
   const host=document.getElementById('desktop-host'),message=document.getElementById('desktop-message');
@@ -7,7 +10,7 @@
   const send=payload=>{if(ws.readyState===1&&!closing)ws.send(JSON.stringify({type:'desktop-terminal-event',payload}));};
   const action=value=>{if(ws.readyState===1)ws.send(JSON.stringify({type:'desktop-terminal-action',action:value}));if(['dock','close'].includes(value))closing=true;};
   const bytes=data=>Uint8Array.from(atob(data),c=>c.charCodeAt(0));
-  function resize(){clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(term&&host.clientHeight){fit.fit();send({kind:'resize',cols:term.cols,rows:term.rows});}},80);}
+  function resize(){positionUploadPicker(panel?.querySelector('.fo-local-picker'));clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(term&&host.clientHeight){fit.fit();send({kind:'resize',cols:term.cols,rows:term.rows});}},80);}
   function syncView(current,fresh){
     if(current.nodeType!==Node.ELEMENT_NODE){if(current.nodeValue!==fresh.nodeValue)current.nodeValue=fresh.nodeValue;return;}
     // xterm保持连接，状态同步不能中断其焦点、选区或输入法组合。
@@ -65,8 +68,33 @@
         if(panel.querySelector('.serial-format')?.value==='hex'){panel.querySelector('.terminal-cmd-textarea')?.focus();return;}
         send({kind:'input',data:value});
       });
-      panel.querySelector('.terminal-xterm').addEventListener('contextmenu',async e=>{
-        e.preventDefault();try{const value=await navigator.clipboard.readText();if(value&&!term.options.disableStdin)send({kind:'input',data:value});}catch{}
+      async function readPaste({ allowSelected = false } = {}) {
+        const clipboardText = await navigator.clipboard?.readText().catch(() => '');
+        return {
+          ...pasteGuard({ clipboardText, selectionText: term.getSelection(),
+            disableStdin: term.options.disableStdin, allowSelected }),
+          clipboardText,
+        };
+      }
+      async function paste(options) {
+        const guard = await readPaste(options);
+        if (guard.enabled) term.paste(guard.clipboardText);
+      }
+      panel.querySelector('.terminal-xterm').addEventListener('contextmenu', e => {
+        e.preventDefault();
+        if (e.ctrlKey || !host.classList.contains('ui-compact')) {
+          paste();
+          return;
+        }
+        const pasteOptions = { allowSelected: true };
+        showTerminalContextMenu({
+          x: e.clientX, y: e.clientY, readPaste: () => readPaste(pasteOptions),
+          items: [
+            { id: 'paste', title: '粘贴', enabled: false, reason: '正在读取剪贴板…',
+              activate: () => paste(pasteOptions) },
+            ...serialToolbarMenuItems(panel),
+          ],
+        });
       });
       term.onSelectionChange(()=>{const value=term.getSelection();if(value)navigator.clipboard?.writeText(value).catch(()=>{});});
     }
@@ -79,6 +107,8 @@
     if(dialog&&dialog.dataset.desktopControl!==previousDialogId)dialog.querySelector('input,textarea')?.focus();
     else if(previousDialog&&!dialog)term.focus();
     else if(focused){const element=panel.querySelector('[data-desktop-control="'+focused+'"]');element?.focus();if(typeof selection==='number'&&!window.CommandColumnEditor?.isComposing(element))try{element.setSelectionRange(selection,selectionEnd);}catch{}}
+    // 紧凑态跨独立窗口同步：随快照下发，镜像窗用同一个 class 命中同一批样式。
+    host.classList.toggle('ui-compact',!!data.uiCompact);
     message.hidden=true;applying=false;resize();
   }
   ws.onopen=()=>ws.send(JSON.stringify({type:'desktop-terminal-attach',windowId,token}));

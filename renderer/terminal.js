@@ -3,8 +3,10 @@
 // 依赖方向：core/net/notify/relay <- terminal.js（不反向引用 app.js）。
 // ============================================================
 import { $$, state, terminalDecoders } from './core.js';
+import { appendCmdHistory, loadCmdHistory, saveUiState } from './ui-state.js';
 import { callWS, reportUiAction, sendWS, ws } from './net.js';
 import { showToast } from './notify.js';
+import { positionUploadPicker, serialToolbarMenuItems, showTerminalContextMenu } from './terminal-context-menu.js';
 import {
   deviceLabel,
   isDeviceUsable,
@@ -12,6 +14,15 @@ import {
   openRelayConfigDialog,
   relayPeerLabel,
 } from './relay.js';
+import {
+  broadcastPlan,
+  menuItems,
+  pasteGuard,
+  resolveCmdVisibility,
+  shouldAutoCompact,
+  summarizeBroadcast,
+  TERMINAL_TOOLS,
+} from './terminal-menu-core.js';
 
 // Drag state stored per-element via dataset (no global shared state)
 export function initDragResize() {
@@ -238,7 +249,7 @@ export function showAboutDialog() {
   const overlay = document.createElement('div');
   overlay.className = 'cmd-edit-overlay';
   overlay.innerHTML = `
-    <div class="about-dialog">
+    <div class="dm-dialog about-dialog">
       <h3>关于 DevMux</h3>
       <div class="about-logo">📱</div>
       <div class="about-info">
@@ -653,7 +664,9 @@ export function createTerminalPanel(key, device) {
   const container = document.getElementById('terminal-container');
 
   const panel = document.createElement('div');
-  panel.className = 'terminal-panel';
+  // 设备面板专属标记：紧凑模式的「工具条进右键菜单」只作用于设备终端，
+  // 串口 / 本机终端的工具条另有状态行与控制权按钮，保持原样。
+  panel.className = 'terminal-panel device-terminal-panel';
   panel.dataset.key = key;
 
   // Build header
@@ -698,7 +711,7 @@ export function createTerminalPanel(key, device) {
   // Save references
   state.terminals[key] = {
     term, fitAddon, panel, header,
-    xtermDiv: cell.xtermDiv, cmdTextarea: cell.cmdTextarea,
+    xtermDiv: cell.xtermDiv, cmdTextarea: cell.cmdTextarea, cmdDiv: cell.cmdDiv,
     toolbar: cell.toolbar, fileOps: cell.fileOps, devBrowser: cell.devBrowser,
     foLocal: cell.foLocal, foRemote: cell.foRemote,
     foExec: cell.foExec, foClose: cell.foClose,
@@ -764,11 +777,8 @@ export function createTerminalPanel(key, device) {
       const text = cell.cmdTextarea.value;
       if (text) {
         sendWS({ type: 'write-terminal', key, data: text + '\n' });
-        // Save to history (dedup with last entry)
-        if (t._cmdHistory[t._cmdHistory.length - 1] !== text) {
-          t._cmdHistory.push(text);
-          if (t._cmdHistory.length > 50) t._cmdHistory.shift();
-        }
+        // Save to history（D-3：与持久化源合并后回写，多终端共享同一份历史且不互相覆盖）
+        t._cmdHistory = appendCmdHistory(text);
         t._cmdHistoryIdx = -1;
         cell.cmdTextarea.value = '';
       }
@@ -789,6 +799,22 @@ export function createTerminalPanel(key, device) {
   // Wire: toolbar file-ops
   _wireFileOps(key, cell);
   _wireDeviceFileEdit(key, cell);
+
+  // 阶段 5：命令行显隐跟随面板尺寸（阈值判定 + 手动覆盖），
+  // 工具条的浮层外壳跟随内部 display 切换；两者都只在尺寸/样式变化时跑。
+  if (window.ResizeObserver) {
+    t._cellObserver = new ResizeObserver(() => {
+      syncCmdVisibility(key);
+      positionUploadPicker(t.foLocalPicker);
+    });
+    t._cellObserver.observe(cell.xtermDiv);
+    t._cellObserver.observe(cell.el);
+  }
+  if (window.MutationObserver) {
+    t._toolObserver = new MutationObserver(() => { syncToolShell(key); });
+    t._toolObserver.observe(cell.toolbar, { subtree: true, attributes: true, attributeFilter: ['style'] });
+  }
+  syncCmdVisibility(key);
 
   // Wire: header buttons
   header.querySelector('.minimize').addEventListener('click', () => {
@@ -1014,6 +1040,16 @@ export function _buildPanelCell(key, device) {
   };
 }
 
+/** 读 :root 上的 token 求值结果；取不到时用兜底常量。 */
+function _tokenColor(name, fallback) {
+  try {
+    const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return value || fallback;
+  } catch (e) {
+    return fallback;
+  }
+}
+
 /** Create xterm terminal and fit addon */
 export function _initTerminal(key, device, xtermDiv) {
   const term = new Terminal({
@@ -1024,13 +1060,21 @@ export function _initTerminal(key, device, xtermDiv) {
     fontSize: state.fontSize,
     fontFamily: "'Cascadia Mono', 'Cascadia Code', 'Fira Code', 'Consolas', 'Segoe UI Symbol', 'Microsoft YaHei UI', monospace",
     theme: {
-      background: '#1a1a2e', foreground: '#cdd6f4', cursor: '#89b4fa',
+      // xterm 要的是求值后的颜色字面量，不能写 var()：这里读 token 的最终值，
+      // 读不到（首帧样式未就绪）才退回常量，保证终端永远有可用配色。
+      background: _tokenColor('--bg-input', '#1a1a2e'),
+      foreground: _tokenColor('--text', '#cdd6f4'),
+      cursor: _tokenColor('--accent', '#b4befe'),
       selectionBackground: '#45475a',
-      black: '#45475a', red: '#f38ba8', green: '#a6e3a1',
-      yellow: '#f9e2af', blue: '#89b4fa', magenta: '#f5c2e7',
+      black: '#45475a', red: _tokenColor('--error', '#f38ba8'),
+      green: _tokenColor('--success', '#a6e3a1'),
+      yellow: _tokenColor('--warn', '#f9e2af'),
+      blue: _tokenColor('--accent', '#b4befe'), magenta: '#f5c2e7',
       cyan: '#94e2d5', white: '#bac2de',
-      brightBlack: '#585b70', brightRed: '#f38ba8', brightGreen: '#a6e3a1',
-      brightYellow: '#f9e2af', brightBlue: '#89b4fa', brightMagenta: '#f5c2e7',
+      brightBlack: '#585b70', brightRed: _tokenColor('--error', '#f38ba8'),
+      brightGreen: _tokenColor('--success', '#a6e3a1'),
+      brightYellow: _tokenColor('--warn', '#f9e2af'),
+      brightBlue: _tokenColor('--accent', '#b4befe'), brightMagenta: '#f5c2e7',
       brightCyan: '#94e2d5', brightWhite: '#a6adc8',
     },
     allowTransparency: false,
@@ -1048,37 +1092,275 @@ export function _initTerminal(key, device, xtermDiv) {
     if (sel) copyTextToClipboard(sel);
   });
 
-  // Right-click = paste clipboard into terminal
+  // 右键：紧凑模式（默认）弹终端菜单，粘贴置顶并按三判定决定可点性；
+  // Ctrl+右键直达粘贴；DEVMUX_UI_COMPACT=0 退回旧的「右键即粘贴」路径。
+  // 选中文本自动复制（onSelectionChange）保持不变。
   xtermDiv.addEventListener('contextmenu', async (e) => {
     e.preventDefault();
     e.stopPropagation();
-    let text = '';
-    try {
-      if (navigator.clipboard && navigator.clipboard.readText) {
-        text = await navigator.clipboard.readText();
-      }
-    } catch (err) {}
-    if (!text) text = await readClipboardLegacy();
-    if (!text) return;
-    // Inject text through xterm's hidden textarea (triggers onData → WS)
-    const ta = term.textarea;
-    try {
-      if (ta) {
-        ta.focus();
-        ta.value = text;
-        ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-        ta.value = '';
-      } else {
-        term.write(text);
-      }
-    } catch (err) {
-      term.write(text);
+    if (e.ctrlKey || !state.uiCompact) {
+      await pasteIntoTerminal(key, term);
+      return;
     }
+    openTerminalContextMenu({ x: e.clientX, y: e.clientY, key, term });
   });
 
   window.TerminalWindows?.record(key, term);
   return { term, fitAddon };
  }
+
+// ============================================================
+// 阶段 5：粘贴三判定 / 终端右键菜单 / 工具容器 / 命令行阈值 / 广播输入
+// ============================================================
+
+/** 读剪贴板并做三判定；读不到剪贴板时按「空剪贴板」禁用，不抛异常。 */
+export async function readPasteGuard(term, { allowSelected = false } = {}) {
+  let text = '';
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      text = await navigator.clipboard.readText();
+    }
+  } catch (err) {}
+  if (!text) text = await readClipboardLegacy();
+  const guard = pasteGuard({
+    clipboardText: text,
+    selectionText: term.getSelection ? term.getSelection() : '',
+    disableStdin: !!(term.options && term.options.disableStdin),
+    allowSelected,
+  });
+  guard.clipboardText = text;
+  return guard;
+}
+
+/**
+ * 菜单明确选择粘贴时允许使用刚复制的选区，直达粘贴仍防止误发。
+ */
+export async function pasteIntoTerminal(key, term, options) {
+  const guard = await readPasteGuard(term, options);
+  if (!guard.enabled) {
+    showToast('info', '终端粘贴', guard.reason || '当前不能粘贴');
+    return false;
+  }
+  term.focus();
+  term.paste(guard.clipboardText);
+  reportUiAction('terminal-paste', String(key));
+  return true;
+}
+
+export function openTerminalContextMenu({ x, y, key, term } = {}) {
+  const t = state.terminals[key];
+  if (!t) return null;
+  const cmdInput = t.cmdTextarea?.closest('.terminal-cmd-input');
+  const cmdVisible = !!(cmdInput && !cmdInput.classList.contains('cmd-hidden'));
+  const paste = { enabled: false, reason: '正在读取剪贴板…' };
+  const pasteOptions = { allowSelected: true };
+  const tools = TERMINAL_TOOLS.filter(tool => t[TOOL_KINDS[tool.id]]).map(tool => {
+    const button = t[TOOL_KINDS[tool.id]];
+    return { ...tool, enabled: !button.disabled, reason: button.disabled ? button.title : '' };
+  });
+  const items = menuItems({ paste, cmdVisible, tools }).map(item => ({
+    ...item,
+    activate: item.id === 'paste' ? () => pasteIntoTerminal(key, term, pasteOptions)
+      : item.id === 'toggle-cmd' ? () => toggleCmdInput(key)
+      : () => triggerTool(item.id.slice('tool-'.length), key),
+  }));
+  if (t.serialPort) items.push(...serialToolbarMenuItems(t.panel));
+  const menu = showTerminalContextMenu({ x, y, items, readPaste: () => readPasteGuard(term, pasteOptions) });
+  reportUiAction('terminal-context-menu', String(key));
+  return menu;
+}
+
+// ---- 工具容器（ADR-4：对话框 / 浮层都复用原工具条的同一套接线） ----
+const TOOL_KINDS = Object.freeze({
+  upload: 'uploadBtn', download: 'downloadBtn', edit: 'editBtn',
+  log: 'logBtn', shortcuts: 'cmdBtn',
+});
+
+function triggerTool(kind, key) {
+  const t = state.terminals[key];
+  const name = TOOL_KINDS[kind];
+  const button = t && name && t[name];
+  if (!button || button.disabled) {
+    showToast('warning', '终端工具', button?.title || '该工具在当前终端不可用');
+    return false;
+  }
+  // 按钮即使在紧凑模式下被隐藏，click() 依然触发同一套接线。
+  button.click();
+  return true;
+}
+
+export function openToolDialog(kind, key) {
+  if (!['upload', 'download', 'edit'].includes(kind)) return false;
+  reportUiAction('tool-open', `${key}:${kind}`);
+  return triggerTool(kind, key);
+}
+
+export function openToolPopover(kind, key) {
+  if (!['log', 'shortcuts'].includes(kind)) return false;
+  reportUiAction('tool-open', `${key}:${kind}`);
+  return triggerTool(kind, key);
+}
+
+/**
+ * 工具结果落点：写进面板内的 fo-status 结果区（对话框 / 浮层里都可见）；
+ * 结果区不存在时退回状态栏提示，不丢结果。
+ */
+export function setToolResult(key, text, kind = '') {
+  const t = typeof key === 'string' ? state.terminals[key] : null;
+  if (t && t.foStatus) {
+    t.foStatus.textContent = text || '';
+    t.foStatus.title = text || '';
+    t.foStatus.dataset.kind = kind;
+    t.foStatus.style.display = text ? 'block' : 'none';
+    return true;
+  }
+  showToast(kind === 'error' ? 'error' : 'info', '工具结果', text || '');
+  return false;
+}
+
+/** 工具条开合 → 浮层外壳：紧凑模式下对话框类工具与浮层类工具分别换壳。 */
+export function syncToolShell(key) {
+  const t = state.terminals[key];
+  if (!state.uiCompact || !t?.toolbar) return false;
+  const shown = name => !!(t[name] && t[name].style.display && t[name].style.display !== 'none');
+  const dialogOpen = shown('fileOps') || shown('editOps');
+  const popoverOpen = shown('logMenu') || shown('cmdPopup');
+  const open = dialogOpen || popoverOpen;
+  t.toolbar.classList.toggle('tool-open', open);
+  t.toolbar.classList.toggle('as-dialog', dialogOpen);
+  t.toolbar.classList.toggle('dm-dialog', dialogOpen);
+  t.toolbar.classList.toggle('as-popover', popoverOpen);
+  t.toolbar.setAttribute('aria-hidden', String(!open));
+  return open;
+}
+
+// ---- 命令行显隐（阈值自动隐藏 + 手动覆盖优先 + 会话内记忆） ----
+export function syncCmdVisibility(key) {
+  const t = state.terminals[key];
+  const cmdInput = t && t.cmdTextarea && t.cmdTextarea.closest('.terminal-cmd-input');
+  if (!cmdInput) return false;
+  const xterm = t.panel.querySelector('.terminal-xterm');
+  const panelHeight = t.panel.clientHeight;
+  if (!panelHeight || !xterm) return false;
+  const wasHidden = cmdInput.classList.contains('cmd-hidden');
+  // 始终按命令框展开时的可用高度判定，避免隐藏后释放的空间触发反复显隐。
+  const xtermHeight = xterm.clientHeight - (wasHidden ? (parseInt(cmdInput.style.height, 10) || 34) : 0);
+  const decision = resolveCmdVisibility({
+    cmdOverride: cmdInput.dataset.cmdOverride,
+    xtermHeight,
+    panelHeight,
+    compact: !!state.uiCompact,
+  });
+  cmdInput.classList.toggle('cmd-hidden', !decision.visible);
+  if (wasHidden !== !decision.visible && t.fitAddon) {
+    try { t.fitAddon.fit(); } catch {}
+  }
+  return decision.visible;
+}
+
+/** 菜单「显示/隐藏命令行」：手动覆盖优先于自动阈值，会话内记忆，不写盘。 */
+export function toggleCmdInput(key) {
+  const t = state.terminals[key];
+  const cmdInput = t && t.cmdTextarea && t.cmdTextarea.closest('.terminal-cmd-input');
+  if (!cmdInput) return false;
+  const hidden = cmdInput.classList.contains('cmd-hidden');
+  cmdInput.dataset.cmdOverride = hidden ? 'show' : 'hide';
+  syncCmdVisibility(key);
+  return true;
+}
+
+// ---- 广播输入（P1）：同一行命令并排写进多台设备，逐设备隔离结果 ----
+export function broadcastInput(text, deviceIds) {
+  const targets = Array.isArray(deviceIds) ? deviceIds : writableBroadcastTargets();
+  const jobs = broadcastPlan(text, targets);
+  const results = jobs.map(job => {
+    const t = state.terminals[job.key];
+    if (!t || typeof t.nativeInput !== 'function') {
+      return { key: job.key, ok: false, error: '该终端不接受广播输入' };
+    }
+    if (t.term && t.term.options && t.term.options.disableStdin) {
+      return { key: job.key, ok: false, error: '终端只读或控制权不在本端' };
+    }
+    try {
+      const payload = t.computer && !t.serialPort ? job.text.replace(/\r?\n/g, '\r') + '\r' : job.text + '\n';
+      if (t.nativeInput(payload) === false) {
+        return { key: job.key, ok: false, error: '终端连接不可用' };
+      }
+      t._cmdHistory = appendCmdHistory(job.text);
+      t._cmdHistoryIdx = -1;
+      return { key: job.key, ok: true };
+    } catch (error) {
+      return { key: job.key, ok: false, error: String((error && error.message) || error) };
+    }
+  });
+  return summarizeBroadcast(results);
+}
+
+function writableBroadcastTargets() {
+  return terminalPanelKeys().filter(key => {
+    const terminal = state.terminals[key];
+    return typeof terminal?.nativeInput === 'function' && !terminal.term?.options?.disableStdin;
+  });
+}
+
+let broadcastTargets = [];
+
+/** 广播输入对话框：命令面板「终端：广播输入」打开。 */
+export function openBroadcastDialog() {
+  const dialog = document.getElementById('broadcast-dialog');
+  const textarea = document.getElementById('broadcast-text');
+  const hint = document.getElementById('broadcast-hint');
+  if (!dialog || !textarea) return false;
+  broadcastTargets = writableBroadcastTargets();
+  if (!broadcastTargets.length) {
+    showToast('warning', '广播输入', '没有可写的设备终端');
+    return false;
+  }
+  if (hint) hint.textContent = `将发送到 ${broadcastTargets.length} 台设备的终端（Enter 发送）`;
+  dialog.hidden = false;
+  textarea.value = '';
+  setTimeout(() => textarea.focus(), 30);
+  return true;
+}
+
+function closeBroadcastDialog() {
+  const dialog = document.getElementById('broadcast-dialog');
+  if (dialog) dialog.hidden = true;
+}
+
+export function initBroadcastDialog() {
+  const dialog = document.getElementById('broadcast-dialog');
+  const textarea = document.getElementById('broadcast-text');
+  const send = document.getElementById('broadcast-send');
+  const cancel = document.getElementById('broadcast-cancel');
+  if (!dialog || !textarea || !send || !cancel) return false;
+  const submit = () => {
+    const text = textarea.value.replace(/\n$/, '');
+    if (!text) return;
+    const result = broadcastInput(text, broadcastTargets);
+    closeBroadcastDialog();
+    if (result.failed.length) {
+      showToast('warning', '广播输入',
+        `已发送 ${result.sent.length} 台，失败 ${result.failed.length} 台：${result.failed.join('、')}`);
+    } else {
+      showToast('success', '广播输入', `已发送到 ${result.sent.length} 台设备终端`);
+    }
+  };
+  send.addEventListener('click', submit);
+  cancel.addEventListener('click', closeBroadcastDialog);
+  textarea.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && !e.ctrlKey) {
+      e.preventDefault();
+      submit();
+    } else if (e.key === 'Escape') {
+      closeBroadcastDialog();
+    }
+  });
+  dialog.addEventListener('mousedown', (e) => {
+    if (e.target === dialog) closeBroadcastDialog();
+  });
+  return true;
+}
 
 // --- Clipboard helpers ---
 export function copyTextToClipboard(text) {
@@ -1129,12 +1411,7 @@ export function _wireFileOps(key, cell) {
   const { fileOps } = t;
 
   // 传输结果留在面板内：成功提示不弹窗，失败提示会合并，只有这里能稳定看到结果。
-  const setTransferStatus = (text, kind = '') => {
-    t.foStatus.textContent = text || '';
-    t.foStatus.title = text || '';
-    t.foStatus.dataset.kind = kind;
-    t.foStatus.style.display = text ? 'block' : 'none';
-  };
+  const setTransferStatus = (text, kind = '') => setToolResult(key, text, kind);
 
   const toggleFileOps = (op) => {
     reportUiAction('file-op-toggle', `${key}:${op}`);
@@ -1471,6 +1748,7 @@ export function _wireFileOps(key, cell) {
       return;
     }
     t.foLocalPickerMenu.style.display = t.foLocalPickerMenu.style.display === 'none' ? 'flex' : 'none';
+    positionUploadPicker(t.foLocalPicker);
   });
   t.foPickFiles.addEventListener('click', () => {
     t.foLocalPickerMenu.style.display = 'none';
@@ -1627,8 +1905,9 @@ export function _wireFileOps(key, cell) {
 
   // Per-terminal selected group index
   t._cmdGroupIndex = 0;
-  // Per-terminal command history (up to 50)
-  t._cmdHistory = [];
+  // Per-terminal command history (up to 50)。D-3：启动时从 localStorage 恢复一份
+  // 副本（旧值缺失即空数组），之后按输入顺序回写，实现跨会话保留。
+  t._cmdHistory = loadCmdHistory();
   t._cmdHistoryIdx = -1;
 
   async function renderCommands() {
@@ -1729,7 +2008,7 @@ export function _wireFileOps(key, cell) {
     const overlay = document.createElement('div');
     overlay.className = 'cmd-edit-overlay';
     overlay.innerHTML = `
-      <div class="cmd-edit-dialog">
+      <div class="dm-dialog cmd-edit-dialog">
         <h3>${index >= 0 && index < cmds.length ? '编辑指令' : '新建指令'}</h3>
         <label>名称</label>
         <input class="cmd-edit-name" value="${existing.name.replace(/"/g, '&quot;')}" placeholder="指令名称" spellcheck="false" />
@@ -1774,7 +2053,7 @@ export function _wireFileOps(key, cell) {
       </div>`;
     }
     overlay.innerHTML = `
-      <div class="cmd-edit-dialog" style="min-width:280px">
+      <div class="dm-dialog cmd-edit-dialog" style="min-width:280px">
         <h3>管理指令集</h3>
         <div class="cmd-group-mgr-list">${itemsHtml}</div>
         <div class="cmd-edit-btns" style="margin-top:8px">
@@ -2069,7 +2348,7 @@ export function _wireDeviceFileEdit(key, cell) {
     const overlay = document.createElement('div');
     overlay.className = 'inline-edit-overlay';
     overlay.innerHTML = `
-      <div class="inline-edit-dialog">
+      <div class="dm-dialog inline-edit-dialog">
         <div class="inline-edit-header">
           <div class="inline-edit-title">直接编辑设备文件</div>
           <button class="inline-edit-close" title="关闭">✕</button>
@@ -2128,6 +2407,8 @@ export function removeTerminalPanel(key) {
   if (t) {
     if (t.computer) { t.close(); return; }
     t.windowManager?.destroy();
+    t._cellObserver?.disconnect();
+    t._toolObserver?.disconnect();
     try { t.term.dispose(); } catch {}
     if (t.panel.parentNode) t.panel.parentNode.removeChild(t.panel);
     delete state.terminals[key];
@@ -2180,6 +2461,10 @@ export function updateTerminalPanels() {
 
   syncTerminalControls();
   applyLayout(state.layout);
+  // 空状态引导：只有「一个终端都没有」时才提示怎么开始；
+  // 设备被最小化或拖成独立窗口时不算空，否则会跟已有终端互相打脸。
+  const emptyHint = document.getElementById('terminal-empty-state');
+  if (emptyHint) emptyHint.hidden = terminalPanelKeys().length > 0;
 }
 
 // 电脑终端由界面创建，不能被设备广播覆盖，也不占 ADB 设备配额。
@@ -2192,6 +2477,9 @@ export function applyLayout(layout) {
   container.className = 'terminal-container';
   const count = terminalPanelKeys().filter(k => state.terminals[k] && !state.terminals[k].floatingWindow && !state.terminals[k].panel.classList.contains('minimized')).length;
   container.classList.add(`device-count-${Math.min(count, 4)}`);
+  // 密度自适应兜底（ADR-7）：≥4 台并入一张画布时自动收紧留缝与工具区。
+  container.classList.toggle('density-compact', !!state.uiCompact && shouldAutoCompact(count));
+  container.style.setProperty('--terminal-count', Math.max(1, count));
   container.style.setProperty('--terminal-columns', count < 2 ? 1 : 2);
   container.style.setProperty('--terminal-rows', Math.max(1, Math.ceil(count / 2)));
 
@@ -2235,6 +2523,7 @@ export function refreshAllTerminals() {
 // ============================================================
 export function setLayout(layout) {
   state.layout = layout;
+  saveUiState({ layout });
   $$('.layout-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.layout === layout);
   });
@@ -2243,7 +2532,9 @@ export function setLayout(layout) {
 }
 
 export function initLayoutButtons() {
+  // 按已恢复的 state.layout 同步按钮选中态（HTML 里默认只标了 grid）
   $$('.layout-btn').forEach(btn => {
+    if (btn.dataset.layout) btn.classList.toggle('active', btn.dataset.layout === state.layout);
     btn.addEventListener('click', () => {
       setLayout(btn.dataset.layout);
     });
@@ -2269,7 +2560,13 @@ export function resetLayout() {
     t.panel.classList.remove('minimized', 'highlight');
     t.panel.style.display = '';
     const cmdInput = t.panel.querySelector('.terminal-cmd-input');
-    if (cmdInput) cmdInput.style.height = '34px';
+    if (cmdInput) {
+      cmdInput.style.height = '34px';
+      // 紧凑态复位：手动覆盖与阈值隐藏一并清掉，重新交给阈值判定。
+      delete cmdInput.dataset.cmdOverride;
+      cmdInput.classList.remove('cmd-hidden');
+      syncCmdVisibility(key);
+    }
   }
 
   setLayout('grid');
@@ -2389,10 +2686,13 @@ export function savePathHistory(terminalKey, op, localPath, remotePath) {
 export function initSettings() {
   const fontInput = document.getElementById('set-font-size');
   if (!fontInput) return;
+  // 输入框初值跟随已恢复的 state.fontSize（HTML 里的 value 只是默认值）
+  fontInput.value = state.fontSize;
   fontInput.addEventListener('change', () => {
     const v = parseInt(fontInput.value, 10);
     if (v >= 8 && v <= 32) {
       state.fontSize = v;
+      saveUiState({ fontSize: v });
       for (const key of Object.keys(state.terminals)) {
         try { state.terminals[key].term.options.fontSize = v; } catch {}
       }

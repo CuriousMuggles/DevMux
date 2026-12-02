@@ -158,14 +158,15 @@
     }
 
     function input(data) {
-      if (!alive || term.options.disableStdin) return;
-      if (pending.length + data.length > 256 * 1024) { fail('输入队列已满，请关闭后重新连接'); return; }
+      if (!alive || term.options.disableStdin) return false;
+      if (pending.length + data.length > 256 * 1024) { fail('输入队列已满，请关闭后重新连接'); return false; }
       pending += data;
       activeUntil = Date.now() + 1000;
       clearTimeout(inputTimer);
       inputTimer = setTimeout(flushInput, 5);
       clearTimeout(pollTimer);
       if (!reading) pollTimer = setTimeout(poll, 0);
+      return true;
     }
 
     async function poll() {

@@ -21,10 +21,15 @@ El.prototype.removeChild = function (child) {
   return child;
 };
 El.prototype.addEventListener = function (type, fn) { this.listeners.push([type, fn]); };
+El.prototype.querySelector = function (selector) {
+  this.elements ??= {};
+  return this.elements[selector] ??= new El('div');
+};
 const container = new El('div');
+const body = new El('body');
 const timers = [];
 const context = {
-  document: { getElementById: () => container, createElement: tag => new El(tag) },
+  document: { body, getElementById: () => container, createElement: tag => new El(tag) },
   Date,
   setTimeout: (fn, ms) => { timers.push({ fn, ms, active: true }); return timers.length; },
   clearTimeout: id => { const timer = timers[id - 1]; if (timer) timer.active = false; },
@@ -67,9 +72,12 @@ context.showToast('error', 'relay', 'again', 'journal');
 assert.equal(toasts().length, 1);
 assert.equal(badge().textContent, '⚠ 2');
 
-// 点击角标清零后，同一文案会重新弹一次。
+// 点击角标打开历史并清除重复计数，同一文案可以再次弹出。
 badge().listeners[0][1]();
 assert.equal(badge(), undefined);
+assert.equal(context.isNotificationCenterOpen(), true);
+assert.equal(body.children[0].className, 'nc-overlay');
+assert.ok(body.children[0].querySelector('.nc-list').children.length >= 4);
 context.showToast('error', 'relay', 'fresh', 'journal');
 assert.equal(toasts().length, 2);
 assert.equal(toasts()[1].children[1].textContent, 'fresh');

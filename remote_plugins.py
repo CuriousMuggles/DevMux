@@ -2,7 +2,11 @@
 import base64
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import tempfile
+from contextlib import suppress
 from extension_tools import remote_call
 
 class RemotePlugins:
@@ -98,6 +102,24 @@ def invoke(controller,node_id,action,args):
     return call('finish',{'sha256':digest})
 
 
+def _save_frontend_cache(cache, raw):
+    temporary = None
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(raw)
+        os.replace(temporary, cache)
+        temporary = None
+    except OSError:
+        # 页面已经通过完整性校验，缓存不可写时仍可打开。
+        pass
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+
+
 def frontend(manager, controller, node_id, identifier):
     """Fetch only a sandboxed self-contained page. Never install or run remote code locally."""
     def call(action,args):
@@ -109,22 +131,35 @@ def frontend(manager, controller, node_id, identifier):
     digest=info.get('sha256','');size=info.get('size')
     if not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest) or type(size) is not int or not 0<size<=4*1024*1024:
         raise ValueError('插件界面元数据无效')
-    folder=manager.store.root/'.frontend-cache'/hashlib.sha256((node_id+'\0'+identifier).encode()).hexdigest()
-    cache=folder/(digest+'.html')
-    raw=cache.read_bytes() if cache.is_file() else b''
-    if len(raw)!=size or hashlib.sha256(raw).hexdigest()!=digest:
-        chunks=[];offset=0
-        while offset<size:
-            chunk=base64.b64decode(call('frontend-chunk',{'id':identifier,'sha256':digest,'offset':offset})['data'],validate=True)
-            if not chunk or len(chunk)>32768 or offset+len(chunk)>size:raise ValueError('插件界面数据无效')
-            chunks.append(chunk);offset+=len(chunk)
-        raw=b''.join(chunks)
-        if hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('插件界面校验失败')
-        folder.mkdir(parents=True,exist_ok=True)
-        import tempfile,os
-        with tempfile.NamedTemporaryFile(dir=folder,delete=False) as stream:
-            stream.write(raw);temporary=stream.name
-        os.replace(temporary,cache)
-        for old in folder.glob('*.html'):
-            if old!=cache:old.unlink(missing_ok=True)
-    return {**info,'html':raw.decode('utf-8')}
+    folder = manager.store.root / '.frontend-cache'
+    key = hashlib.sha256((node_id + '\0' + identifier).encode()).hexdigest()
+    # 每个从机和插件保留一份缓存，避免 Windows 路径含两段哈希。
+    cache = folder / (key + '.html')
+    legacy_cache = folder / key / (digest + '.html')
+    for candidate in (cache, legacy_cache):
+        try:
+            with candidate.open('rb') as stream:
+                raw = stream.read(size + 1)
+        except OSError:
+            continue
+        if len(raw) == size and hashlib.sha256(raw).hexdigest() == digest:
+            html = raw.decode('utf-8')
+            if candidate == legacy_cache:
+                _save_frontend_cache(cache, raw)
+            return {**info, 'html':html}
+
+    chunks = []
+    offset = 0
+    while offset < size:
+        chunk = base64.b64decode(call('frontend-chunk', {'id':identifier, 'sha256':digest, 'offset':offset})['data'],
+                                 validate=True)
+        if not chunk or len(chunk) > 32768 or offset + len(chunk) > size:
+            raise ValueError('插件界面数据无效')
+        chunks.append(chunk)
+        offset += len(chunk)
+    raw = b''.join(chunks)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('插件界面校验失败')
+    html = raw.decode('utf-8')
+    _save_frontend_cache(cache, raw)
+    return {**info, 'html':html}

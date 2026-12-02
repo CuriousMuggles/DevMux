@@ -62,15 +62,15 @@
     terminalLayer.setAttribute('role', 'dialog'); terminalLayer.setAttribute('aria-label', `Serial · ${opened.port}`);
     terminalLayer.innerHTML = `<div class="terminal-panel powershell-terminal-panel serial-terminal-panel">
       <div class="terminal-panel-header"><span class="header-title"></span><span class="header-badge"></span>
+      <button class="header-btn serial-control-toggle" type="button" data-state="takeover" title="接管输入权" aria-label="接管输入权"><span class="serial-control-icon" aria-hidden="true">⌨</span><span class="serial-control-label">接管</span></button>
       <button class="header-btn minimize" title="最小化">−</button><button class="header-btn maximize" title="最大化">□</button><button class="header-btn close" title="关闭串口接入">×</button></div>
       <div class="terminal-cell"><div class="terminal-xterm serial-terminal-host"></div>
       <div class="cell-toolbar-handle" data-target="xterm" title="拖拽调整终端高度"></div>
       <div class="cell-toolbar"><div class="cell-toolbar-row serial-toolbar">
-        <button class="file-op-btn serial-xmodem-icon serial-xmodem-toggle" title="XMODEM 文件传输" aria-label="XMODEM 文件传输">⇄</button>
-        <button class="file-op-btn log serial-log" title="串口日志记录">📋</button>
-        <button class="file-op-btn cmd serial-shortcuts" title="快捷指令">⚡</button>
-        <button class="file-op-btn serial-control-toggle" type="button" data-state="takeover" title="接管输入权" aria-label="接管输入权"><span class="serial-control-icon" aria-hidden="true">⌨</span><span class="serial-control-label">接管</span></button>
-        <button class="file-op-btn serial-settings-toggle" title="串口设置">⚙</button>
+        <button class="file-op-btn serial-xmodem-icon serial-xmodem-toggle" data-serial-menu-action="serial-xmodem" title="XMODEM 文件传输" aria-label="XMODEM 文件传输">⇄</button>
+        <button class="file-op-btn log serial-log" data-serial-menu-action="serial-log" title="串口日志记录">📋</button>
+        <button class="file-op-btn cmd serial-shortcuts" data-serial-menu-action="serial-shortcuts" title="快捷指令">⚡</button>
+        <button class="file-op-btn serial-settings-toggle" data-serial-menu-action="serial-settings" title="串口设置">⚙</button>
         </div>
         <div class="cell-toolbar-row"><span class="serial-status" role="status"></span></div>
         <button class="serial-send" hidden aria-hidden="true" tabindex="-1">发送命令</button>
@@ -389,8 +389,8 @@
       command.value = '';
     }
     const terminalInput = data => {
-      if (format.value === 'hex') { command.focus(); return; }
-      input(data.replace(/\r\n|\r|\n/g, lineEnding()), 'text');
+      if (format.value === 'hex') { command.focus(); return false; }
+      return input(data.replace(/\r\n|\r|\n/g, lineEnding()), 'text');
     };
     term.onData(terminalInput);
     command.onkeydown = event => {

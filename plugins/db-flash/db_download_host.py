@@ -5,6 +5,36 @@ import runpy
 import sys
 
 
+def _unique_device_finder(find, arguments):
+    def configured_pids():
+        try:
+            return {int(pid, 0) for pid in arguments[arguments.index('-u') + 1].split(',')}
+        except (ValueError, IndexError):
+            return set()
+
+    products = configured_pids()
+
+    def unique_device(*args, **kwargs):
+        # 原脚本没有序列号参数。跨候选 PID 检测多板，避免脚本选中错误设备。
+        if not kwargs.get('find_all') and kwargs.get('idVendor') in (0x3902, 0x696D):
+            product = kwargs.get('idProduct')
+            search = {**kwargs, 'find_all':True}
+            if product in products and len(products) > 1:
+                devices = [device for pid in products
+                           for device in find(*args, **{**search, 'idProduct':pid})]
+            else:
+                devices = list(find(*args, **search))
+            if len(devices) > 1:
+                print('发现多块 USB 下载设备，请只连接一块测试板', file=sys.stderr)
+                raise SystemExit(1)
+            if product is None:
+                return next(iter(devices), None)
+            return next((device for device in devices if device.idProduct == product), None)
+        return find(*args, **kwargs)
+
+    return unique_device
+
+
 def run_host(arguments):
     # windowed EXE 的 sys.stdout 为 None，恢复继承的管道，保证原脚本连续打印。
     if os.name == 'nt':
@@ -31,18 +61,7 @@ def run_host(arguments):
                     original = module.get_backend
                     module.get_backend = lambda *a, _original=original, _backend=backend, **kw: _backend if not a and not kw else _original(*a, **kw)
                     break
-    find = usb.core.find
-    def unique_device(*args, **kwargs):
-        # 原脚本不支持 USB 序列号，USB 下载阶段必须只有一块同型号板。
-        # 0x3902 为 U-Boot 下载阶段，0x696d 为 p300-udp 的 SPL/BootROM 下载阶段。
-        if not kwargs.get('find_all') and kwargs.get('idVendor') in (0x3902, 0x696D):
-            devices = list(find(*args, **{**kwargs, 'find_all': True}))
-            if len(devices) > 1:
-                print('发现多块 USB 下载设备，请只连接一块测试板', file=sys.stderr)
-                raise SystemExit(1)
-            return devices[0] if devices else None
-        return find(*args, **kwargs)
-    usb.core.find = unique_device
+    usb.core.find = _unique_device_finder(usb.core.find, arguments[1:])
     sys.argv = [str(script), *arguments[1:]]
     sys.dont_write_bytecode = True
     runpy.run_path(str(script), run_name='__main__')

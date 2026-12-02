@@ -7,13 +7,13 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>DevMux v__APP_VERSION__</title>
-  <link rel="icon" type="image/png" href="favicon.png?v=1">
-  <script>const WS_PORT = __WS_PORT__; const APP_VERSION = '__APP_VERSION__';</script>
-  <link rel="stylesheet" href="vendor/xterm.css?v=52">
-  <link rel="stylesheet" href="style.css?v=52">
-  <link rel="stylesheet" href="tool-floating-window.css?v=55">
-  <link rel="stylesheet" href="plugins.css?v=52">
-  <link rel="stylesheet" href="update.css?v=1">
+  <link rel="icon" type="image/png" href="favicon.png?v=59">
+  <script>const WS_PORT = __WS_PORT__; const APP_VERSION = '__APP_VERSION__'; const UI_COMPACT = '__UI_COMPACT__';</script>
+  <link rel="stylesheet" href="vendor/xterm.css?v=59">
+  <link rel="stylesheet" href="style.css?v=59">
+  <link rel="stylesheet" href="tool-floating-window.css?v=59">
+  <link rel="stylesheet" href="plugins.css?v=59">
+  <link rel="stylesheet" href="update.css?v=59">
 </head>
 <body>
   <!-- 顶部标签栏 -->
@@ -53,14 +53,20 @@
     <!-- 终端布局 -->
     <div id="panel-terminal" class="content-panel active">
       <div id="layout-toolbar" class="layout-toolbar">
-        <button class="layout-btn active" data-layout="grid">网格</button>
-        <button class="layout-btn" data-layout="horizontal" title="所有设备保持在同一行；设备较多时可横向滚动。两台设备时与网格布局相同">水平</button>
-        <button class="layout-btn" data-layout="vertical">垂直</button>
-        <button class="layout-btn" data-layout="single">单屏</button>
+        <div class="layout-segment" role="group" aria-label="终端布局">
+          <button class="layout-btn active" data-layout="grid">网格</button>
+          <button class="layout-btn" data-layout="horizontal" title="所有设备保持在同一行；设备较多时可横向滚动。两台设备时与网格布局相同">水平</button>
+          <button class="layout-btn" data-layout="vertical">垂直</button>
+          <button class="layout-btn" data-layout="single">单屏</button>
+        </div>
         <button class="layout-btn layout-reset-btn" id="layout-reset-btn" title="恢复初始布局">↺ 恢复布局</button>
         <span class="layout-status" id="layout-status">0 台设备</span>
       </div>
       <div id="terminal-container" class="terminal-container"></div>
+      <div id="terminal-empty-state" class="empty-state" hidden>
+        <div class="empty-state-title">还没有终端</div>
+        <div class="empty-state-desc">用 USB 连接 Android 设备，或从「窗口」菜单打开 PowerShell / 串口终端。设备接入后会自动出现在这里。</div>
+      </div>
     </div>
 
     <!-- 设置 -->
@@ -96,7 +102,7 @@
 
   <!-- ADB 诊断弹窗：从设备栏直接进入，避免与持久化设置混在一起。 -->
   <div id="diag-overlay" class="diagnostic-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="diag-title">
-    <div class="diagnostic-dialog">
+    <div class="dm-dialog diagnostic-dialog">
       <div class="diagnostic-header">
         <div>
           <h3 id="diag-title">ADB 诊断</h3>
@@ -119,7 +125,7 @@
   </div>
 
   <!-- 终端查找窗口：仅在当前选中的设备终端缓冲区中查找。 -->
-  <div id="terminal-find-dialog" class="terminal-find-dialog" style="display:none" role="dialog" aria-modal="false" aria-labelledby="terminal-find-title">
+  <div id="terminal-find-dialog" class="dm-dialog terminal-find-dialog" style="display:none" role="dialog" aria-modal="false" aria-labelledby="terminal-find-title">
     <div class="terminal-find-header">
       <div>
         <h3 id="terminal-find-title">查找</h3>
@@ -141,10 +147,26 @@
     </div>
   </div>
 
+  <!-- 广播输入：同一行命令并排写进多台设备终端；结果逐设备反馈。 -->
+  <div id="broadcast-dialog" class="diagnostic-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="broadcast-title">
+    <div class="dm-dialog broadcast-dialog">
+      <div class="broadcast-header">
+        <h3 id="broadcast-title">广播输入</h3>
+        <button id="broadcast-cancel" class="diagnostic-close" title="关闭" type="button">✕</button>
+      </div>
+      <p id="broadcast-hint" class="broadcast-hint">将发送到已打开的设备终端</p>
+      <textarea id="broadcast-text" class="broadcast-text" rows="3" spellcheck="false"
+        placeholder="输入命令，Enter 发送到全部可写终端，Shift+Enter 换行"></textarea>
+      <div class="broadcast-actions">
+        <button id="broadcast-send" class="tool-btn primary" type="button">发送</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 跨机中转配置：入口在菜单栏「工具」下。做成弹窗而不是设置页里的常驻区块，
        是因为它是一次性配置 + 看状态的地方，不该占着设置页的视线。 -->
   <div id="relay-config-overlay" class="diagnostic-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="relay-config-title">
-    <div class="diagnostic-dialog relay-config-dialog">
+    <div class="dm-dialog diagnostic-dialog relay-config-dialog">
       <div class="diagnostic-header">
         <div>
           <h3 id="relay-config-title">跨机中转</h3>
@@ -243,7 +265,7 @@
   </div>
 
   <div id="relay-deployment-overlay" class="diagnostic-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="relay-deployment-title">
-    <div class="diagnostic-dialog relay-root-choice-dialog">
+    <div class="dm-dialog diagnostic-dialog relay-root-choice-dialog">
       <div class="diagnostic-header">
         <h3 id="relay-deployment-title">新增部署标识</h3>
         <button id="relay-deployment-close" class="diagnostic-close" title="关闭">✕</button>
@@ -261,7 +283,7 @@
   </div>
 
   <div id="relay-cache-confirm-overlay" class="diagnostic-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="relay-cache-confirm-title">
-    <div class="diagnostic-dialog relay-root-choice-dialog">
+    <div class="dm-dialog diagnostic-dialog relay-root-choice-dialog">
       <div class="diagnostic-header">
         <h3 id="relay-cache-confirm-title">清理共享目录闲置缓存</h3>
         <button id="relay-cache-confirm-close" class="diagnostic-close" title="关闭">✕</button>
@@ -278,7 +300,7 @@
 
   <!-- 换共享目录时，如果目录里已经有上一轮的中转数据，先问清楚要沿用还是清空重建。 -->
   <div id="relay-root-choice-overlay" class="diagnostic-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="relay-root-choice-title">
-    <div class="diagnostic-dialog relay-root-choice-dialog">
+    <div class="dm-dialog diagnostic-dialog relay-root-choice-dialog">
       <div class="diagnostic-header">
         <div>
           <h3 id="relay-root-choice-title">共享目录里已有中转数据</h3>
@@ -299,7 +321,7 @@
 
   <!-- 跨机中转首连确认：新对端首次出现时必须由人确认一次，之后才接受它的请求。 -->
   <div id="relay-confirm-overlay" class="diagnostic-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="relay-confirm-title">
-    <div class="diagnostic-dialog relay-confirm-dialog">
+    <div class="dm-dialog diagnostic-dialog relay-confirm-dialog">
       <div class="diagnostic-header">
         <div>
           <h3 id="relay-confirm-title">跨机中转：确认连接</h3>
@@ -326,22 +348,22 @@
   <!-- 操作通知 -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="vendor/xterm.js?v=52"></script>
-  <script src="vendor/xterm-addon-fit.js?v=52"></script>
-  <script src="tool-floating-window.js?v=52"></script>
-  <script src="remote-tool-context.js?v=52"></script>
-  <script src="command-column-editor.js?v=53"></script>
-  <script src="extension-tool-selection.js?v=1"></script>
-  <script type="module" src="app.js?v=58"></script>
-  <script src="terminal-window.js?v=53"></script>
-  <script src="tool-extra-windows.js?v=52"></script>
-  <script src="powershell-terminal.js?v=52"></script>
-  <script src="serial-shortcuts.js?v=55"></script>
-  <script src="serial-xmodem.js?v=53"></script>
-  <script src="serial-controls-window.js?v=1"></script>
-  <script src="serial-logging.js?v=1"></script>
-  <script src="serial-terminal.js?v=55"></script>
-<script src="plugins.js?v=53"></script>
-<script src="update.js?v=1"></script>
+  <script src="vendor/xterm.js?v=59"></script>
+  <script src="vendor/xterm-addon-fit.js?v=59"></script>
+  <script src="tool-floating-window.js?v=59"></script>
+  <script src="remote-tool-context.js?v=59"></script>
+  <script src="command-column-editor.js?v=59"></script>
+  <script src="extension-tool-selection.js?v=59"></script>
+  <script type="module" src="app.js?v=59"></script>
+  <script src="terminal-window.js?v=59"></script>
+  <script src="tool-extra-windows.js?v=59"></script>
+  <script src="powershell-terminal.js?v=59"></script>
+  <script src="serial-shortcuts.js?v=59"></script>
+  <script src="serial-xmodem.js?v=59"></script>
+  <script src="serial-controls-window.js?v=59"></script>
+  <script src="serial-logging.js?v=59"></script>
+  <script src="serial-terminal.js?v=59"></script>
+<script src="plugins.js?v=59"></script>
+<script src="update.js?v=59"></script>
 </body>
 </html>

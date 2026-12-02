@@ -17,6 +17,7 @@ export const state = {
   currentTab: 'terminal',
   dismissedKeys: {},  // keys the user manually closed — never auto-re-add
   fontSize: 13,
+  uiCompact: true,    // D-4：DEVMUX_UI_COMPACT，默认启用新交互（阶段 5 消费）
   maxDevices: 6,
   diagnostics: { running: false, requestId: null, report: null },
   find: { targetKey: null, matches: [], currentIndex: -1 },

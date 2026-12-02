@@ -44,7 +44,7 @@ def exercise(endpoint):
    command('Input.dispatchMouseEvent',dict(type='mouseReleased',button=button,clickCount=1,**rect),session)
   command('Runtime.enable');time.sleep(2)
   evaluate(r'''(async()=>{
-   window.waitFor=async fn=>{for(let i=0;i<400;i++){if(fn())return;await new Promise(r=>setTimeout(r,20));}throw Error('快捷指令独立窗口等待超时');};
+   window.waitFor=async fn=>{for(let i=0;i<400;i++){if(fn())return;await new Promise(r=>setTimeout(r,20));}throw Error('快捷指令独立窗口等待超时: '+document.getElementById('serial-context')?.textContent+' / '+document.getElementById('serial-select-status')?.textContent);};
    await waitFor(()=>document.getElementById('window-serial')&&typeof ws!=='undefined'&&ws?.readyState===1);
    document.getElementById('window-serial').click();await waitFor(()=>!document.getElementById('serial-open').disabled);
    document.getElementById('serial-port').value='COM3';document.getElementById('serial-open').click();await waitFor(()=>SerialIntegration.windows.size===1);
@@ -54,7 +54,7 @@ def exercise(endpoint):
 
    return true;
   })()''')
-  rect=evaluate("(()=>{const r=shortcutWindow.panel.querySelector('.terminal-panel-header').getBoundingClientRect();return {x:r.x+80,y:r.y+14};})()")
+  rect=evaluate("(()=>{const title=shortcutWindow.panel.querySelector('.header-title');const r=title.getBoundingClientRect();const x=r.x+r.width/2,y=r.y+r.height/2;const hit=document.elementFromPoint(x,y);if(!title.contains(hit))throw Error('标题栏被遮挡: '+hit?.outerHTML.slice(0,180));return {x,y};})()")
   command('Input.dispatchMouseEvent',dict(type='mousePressed',button='left',clickCount=1,**rect))
   for step in range(1,9):command('Input.dispatchMouseEvent',dict(type='mouseMoved',x=rect['x']+160*step/8,y=rect['y']+90*step/8,button='left',buttons=1))
   command('Input.dispatchMouseEvent',dict(type='mouseReleased',x=rect['x']+160,y=rect['y']+90,button='left',clickCount=1))
@@ -66,10 +66,17 @@ def exercise(endpoint):
   assert target,'独立窗口未建立'
   child=command('Target.attachToTarget',dict(targetId=target['targetId'],flatten=True))['sessionId']
   evaluate(r'''(async()=>{window.waitFor=async fn=>{for(let i=0;i<400;i++){if(fn())return;await new Promise(r=>setTimeout(r,20));}throw Error('子窗口等待超时');};await waitFor(()=>document.getElementById('desktop-message').hidden);return true;})()''',child)
+  def open_shortcuts():
+   assert evaluate("getComputedStyle(document.querySelector('.serial-toolbar')).display==='none'", child)
+   click('.serial-terminal-panel .terminal-xterm', child, button='right')
+   assert evaluate("[...document.querySelectorAll('.terminal-context-item[data-menu-id^=serial-]')].map(e=>e.dataset.menuId)", child) == [
+    'serial-xmodem', 'serial-log', 'serial-shortcuts', 'serial-settings']
+   click('.terminal-context-item[data-menu-id="serial-shortcuts"]', child)
+
   def retained():
    time.sleep(.15)
    assert evaluate('shortcutManager.windowId===originalWindowId&&shortcutWindow.sessionId===originalSession&&shortcutWindow.term===originalTerm'),'快捷指令操作使串口停靠或重建会话'
-  click('.serial-shortcuts',child)
+  open_shortcuts()
   evaluate("(async()=>{await waitFor(()=>document.querySelector('.serial-command-popup')?.style.display==='block');return true;})()",child);retained()
   click('.cmd-popup-add',child)
   # 旧代码此处dock并关闭子窗口；必须保持原窗口并在其中编辑。
@@ -104,7 +111,7 @@ def exercise(endpoint):
   evaluate("(async()=>{await waitFor(()=>document.querySelector('.serial-shortcut-dialog'));return true;})()",child)
   click('.serial-shortcut-delete',child)
   evaluate("(async()=>{await waitFor(()=>!document.querySelector('.serial-shortcut-dialog')&&!document.querySelector('.cmd-popup-btn'));return true;})()",child);retained()
-  click('.serial-shortcuts',child);retained()
+  open_shortcuts();retained()
   # 使用真实子窗键盘事件验证Ctrl+Enter选区换行及历史代理，不重建会话。
   click('.terminal-cmd-textarea',child)
   command('Input.insertText',{'text':'AXB'},child)

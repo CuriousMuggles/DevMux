@@ -11,6 +11,12 @@ const REPEAT_TTL_MS = 10 * 60 * 1000;
 const toastEntries = new Map(); // dedupeKey -> { count, text, toast, timer, lastSeen }
 let toastBadge = null;
 
+// 通知历史：弹窗会消失，历史不会。成功类提示本来就不弹窗，但历史里要留一条，
+// 否则「刚才那次上传到底成没成」只能靠翻日志。
+export const HISTORY_LIMIT = 100;
+const notificationHistory = []; // [{ time, kind, title, body }]，最新在末尾
+let notificationCenter = null;
+
 // 中转拒绝提醒的合并键：同一对端的重复拒绝文案会随心跳时长变化
 // （「心跳已中断 1748.1s」→「1742.5s」），只归一化变化的秒数，
 // 不同对端、不同拒绝原因仍各留一条，避免把互不相关的提醒合并掉。
@@ -27,6 +33,24 @@ export function errorDedupeKey(text) {
 
 function fallbackDedupeKey(type, title, body) {
   return `${type}:${title}:${body}`;
+}
+
+/** 追加一条历史并裁到上限。抽成纯函数便于在 Node 里直接测。 */
+export function pushNotificationHistory(entries, entry, limit = HISTORY_LIMIT) {
+  if (!Array.isArray(entries) || !entry) return entries;
+  entries.push(entry);
+  const overflow = entries.length - Math.max(1, limit);
+  if (overflow > 0) entries.splice(0, overflow);
+  return entries;
+}
+
+export function getNotificationHistory() {
+  return notificationHistory.slice();
+}
+
+export function clearNotificationHistory() {
+  notificationHistory.length = 0;
+  if (notificationCenter) renderNotificationCenter();
 }
 
 function pruneEntries(now) {
@@ -66,7 +90,8 @@ function renderBadge(container) {
   if (!toastBadge) {
     toastBadge = document.createElement('div');
     toastBadge.className = 'toast-badge';
-    toastBadge.addEventListener('click', clearRepeats);
+    // 角标原来只清计数；有了历史之后，点它先看清单，清空在面板里做。
+    toastBadge.addEventListener('click', () => { clearRepeats(); openNotificationCenter(); });
     container.appendChild(toastBadge);
   }
   toastBadge.textContent = `⚠ ${total}`;
@@ -84,6 +109,11 @@ function scheduleToastRemoval(entry, delayMs = TOAST_DURATION_MS) {
 
 export function showToast(type, title, body, dedupeKey = null) {
   const container = document.getElementById('toast-container');
+  // 历史先记：成功类不弹窗但同样要留痕，所以放在 container 判空与 success 早退之前。
+  const kindForHistory = type === 'warn' ? 'warning' : type;
+  pushNotificationHistory(notificationHistory, {
+    time: Date.now(), kind: kindForHistory, title, body,
+  });
   if (!container) return;
   // 成功类的提示太吵：操作成功本身在界面上已经能看到，不再弹窗。
   if (type === 'success') return;
@@ -136,4 +166,82 @@ export function showToast(type, title, body, dedupeKey = null) {
   container.appendChild(toast);
   toastEntries.set(key, entry);
   scheduleToastRemoval(entry);
+}
+
+function formatHistoryTime(time) {
+  const d = new Date(time);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function renderNotificationCenter() {
+  if (!notificationCenter) return;
+  const body = notificationCenter.querySelector('.nc-list');
+  if (!body) return;
+  body.textContent = '';
+  const items = notificationHistory.slice().reverse();
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'nc-empty';
+    empty.textContent = '还没有通知';
+    body.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = `nc-item ${item.kind || 'info'}`;
+    const head = document.createElement('div');
+    head.className = 'nc-item-head';
+    const clock = document.createElement('span');
+    clock.className = 'nc-time';
+    clock.textContent = formatHistoryTime(item.time);
+    const title = document.createElement('span');
+    title.className = 'nc-title';
+    title.textContent = item.title || '';
+    head.appendChild(clock);
+    head.appendChild(title);
+    const text = document.createElement('div');
+    text.className = 'nc-body';
+    text.textContent = item.body || '';
+    row.appendChild(head);
+    row.appendChild(text);
+    body.appendChild(row);
+  }
+}
+
+export function isNotificationCenterOpen() {
+  return !!(notificationCenter && !notificationCenter.hidden);
+}
+
+export function closeNotificationCenter() {
+  if (notificationCenter) notificationCenter.hidden = true;
+}
+
+export function openNotificationCenter() {
+  if (!notificationCenter) {
+    notificationCenter = document.createElement('div');
+    notificationCenter.className = 'nc-overlay';
+    notificationCenter.hidden = true;
+    notificationCenter.innerHTML = `
+      <div class="nc-panel" role="dialog" aria-modal="true" aria-label="通知历史">
+        <div class="nc-head"><h3>通知历史</h3>
+          <div class="nc-actions">
+            <button class="tool-btn nc-clear" type="button">清空</button>
+            <button class="tool-btn nc-close" type="button">关闭</button>
+          </div>
+        </div>
+        <div class="nc-list"></div>
+      </div>`;
+    notificationCenter.querySelector('.nc-close').addEventListener('click', closeNotificationCenter);
+    notificationCenter.querySelector('.nc-clear').addEventListener('click', () => {
+      clearNotificationHistory();
+      renderNotificationCenter();
+    });
+    notificationCenter.addEventListener('mousedown', (event) => {
+      if (event.target === notificationCenter) closeNotificationCenter();
+    });
+    document.body.appendChild(notificationCenter);
+  }
+  renderNotificationCenter();
+  notificationCenter.hidden = false;
 }

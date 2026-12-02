@@ -40,10 +40,14 @@ def check(endpoint, manager):
                 if result:return result
                 time.sleep(.03)
             raise AssertionError('日志/配置独立窗等待超时')
-        def click(selector, session=None):
+        def click(selector, session=None, button='left'):
             xy=evaluate("(()=>{const e=document.querySelector("+json.dumps(selector)+");e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()",session)
-            command('Input.dispatchMouseEvent',dict(type='mousePressed',button='left',clickCount=1,**xy),session)
-            command('Input.dispatchMouseEvent',dict(type='mouseReleased',button='left',clickCount=1,**xy),session)
+            command('Input.dispatchMouseEvent',dict(type='mousePressed',button=button,clickCount=1,**xy),session)
+            command('Input.dispatchMouseEvent',dict(type='mouseReleased',button=button,clickCount=1,**xy),session)
+        def open_tool(action, session=None):
+            click('.serial-terminal-panel .terminal-xterm', session, button='right')
+            click(f'.terminal-context-item[data-menu-id="{action}"]', session)
+
         def child(identifier):
             target=wait(lambda:next((t for t in command('Target.getTargets')['targetInfos'] if '/desktop-terminal.html#'+identifier+':' in t['url']),None))
             sid=command('Target.attachToTarget',dict(targetId=target['targetId'],flatten=True))['sessionId']
@@ -58,10 +62,20 @@ def check(endpoint, manager):
         evaluate("window.w=[...SerialIntegration.windows.values()][0];window.p=w.panel;window.originalSession=w.sessionId;window.originalTerm=w.term;true")
         serial_id=evaluate('originalSession')
         wire=manager.serial.ports['COM3']['transport']
-        assert evaluate("[...p.querySelectorAll('.serial-toolbar button')].map(e=>e.textContent.trim())")==['⇄','📋','⚡','⌨交还','⚙']
-        assert evaluate("!p.querySelector('.serial-settings-content .serial-control-toggle')&&p.querySelector('.serial-control-toggle').dataset.state==='release'")
+        assert evaluate("[...p.querySelectorAll('.serial-toolbar button')].map(e=>e.textContent.trim())")==['⇄','📋','⚡','⚙']
+        assert evaluate("p.querySelector('.terminal-panel-header > .serial-control-toggle')?.dataset.state==='release' && p.querySelectorAll('.serial-control-toggle').length===1")
         assert evaluate("p.querySelector('.serial-settings-panel').hidden")
-        click('.serial-settings-toggle')
+        assert evaluate("getComputedStyle(p.querySelector('.serial-toolbar')).display==='none' && p.querySelector('.serial-status').getClientRects().length > 0")
+        click('.serial-terminal-panel .terminal-xterm', button='right')
+        assert evaluate("[...document.querySelectorAll('.terminal-context-item[data-menu-id^=serial-]')].map(e=>e.textContent)") == [
+            'XMODEM 文件传输', '串口日志记录', '快捷指令', '串口设置',
+        ]
+        click('.terminal-panel-header > .serial-control-toggle')
+        wait(lambda:evaluate("p.querySelector('.serial-control-toggle').dataset.state==='takeover'"))
+        assert evaluate("p.querySelector('.serial-control-toggle').title==='接管输入权'")
+        click('.terminal-panel-header > .serial-control-toggle')
+        wait(lambda:evaluate("p.querySelector('.serial-control-toggle').dataset.state==='release'"))
+        open_tool('serial-settings')
         identifier=wait(lambda:next((k for k,v in manager.desktop_terminals.records.items() if v['key'].startswith('settings:')),None))
         cfg=child(identifier)
         output=ROOT/'.agent-runtime/serial-log-toolbar';output.mkdir(parents=True,exist_ok=True)
@@ -70,7 +84,7 @@ def check(endpoint, manager):
         assert evaluate("!document.querySelector('.terminal-xterm')&&document.querySelector('.serial-connection-info').textContent.includes('COM3')",cfg)
         evaluate("(()=>{const e=document.querySelector('.serial-newline');e.value='crlf';e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()",cfg)
         wait(lambda:evaluate("p.querySelector('.serial-newline').value==='crlf'"))
-        click('.serial-settings-toggle')
+        open_tool('serial-settings')
         assert len(manager.desktop_terminals.records)==1
         # 物理参数显式应用且保留原transport/session；未应用草稿不被轮询覆盖。
         evaluate("(()=>{for(const [name,value] of Object.entries({baudrate:'115200',bytesize:'7',parity:'E',stopbits:'2',flowcontrol:'rtscts'})){const e=document.querySelector('.serial-config-'+name);e.value=value;e.dispatchEvent(new Event('change',{bubbles:true}));}return true;})()",cfg)
@@ -84,7 +98,7 @@ def check(endpoint, manager):
         time.sleep(.2);assert evaluate("document.querySelector('.serial-config-baudrate').value",cfg)=='57600', (evaluate("document.querySelector('.serial-config-baudrate').value",cfg), evaluate("p.querySelector('.serial-config-baudrate').value"))
         click('.serial-config-reset',cfg)
         wait(lambda:evaluate("document.querySelector('.serial-config-baudrate').value",cfg)=='115200')
-        click('.serial-xmodem-icon')
+        open_tool('serial-xmodem')
         x_id=wait(lambda:next((k for k,v in manager.desktop_terminals.records.items() if v['key'].startswith('settings:xmodem:')),None))
         xchild=child(x_id)
         assert evaluate("!!document.querySelector('.serial-xmodem')&&!document.querySelector('.serial-config-baudrate')",xchild)
@@ -114,7 +128,7 @@ def check(endpoint, manager):
         async def picker(_name=''):return dict(success=True,path=str(log_path))
         manager._pick_recording_file=picker
         try:
-            click('.serial-log');click('.serial-terminal-panel .log-browse')
+            open_tool('serial-log');click('.serial-terminal-panel .log-browse')
             wait(lambda:evaluate('p.querySelector(".log-save-path").value')==str(log_path))
             click('.serial-terminal-panel .log-toggle')
             wait(lambda:evaluate("p.querySelector('.log-toggle').dataset.running==='true'"))
@@ -138,7 +152,13 @@ def check(endpoint, manager):
             evaluate('w.floating.detach(250,180)')
             terminal_id=wait(lambda:evaluate('w.floating.windowId'))
             detached=child(terminal_id)
-            click('.serial-settings-toggle',detached)
+            control = '.terminal-panel-header > .serial-control-toggle'
+            assert evaluate("document.querySelector('.terminal-panel-header > .serial-control-toggle')?.title==='交还输入权'", detached)
+            click(control, detached)
+            wait(lambda:evaluate("document.querySelector('.serial-control-toggle').dataset.state==='takeover'", detached))
+            click(control, detached)
+            wait(lambda:evaluate("document.querySelector('.serial-control-toggle').dataset.state==='release'", detached))
+            open_tool('serial-settings',detached)
             settings_id=wait(lambda:next((k for k,v in manager.desktop_terminals.records.items() if v['key'].startswith('settings:')),None))
             cfg=child(settings_id)
             assert evaluate('w.sessionId===originalSession&&w.term===originalTerm')

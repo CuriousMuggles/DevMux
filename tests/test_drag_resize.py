@@ -2,7 +2,7 @@
 Verify drag handle: check JS/CSS content, then construct a simulated DOM
 to validate the drag event delegation logic actually works.
 """
-import sys, os, json, time, socket, urllib.request
+import sys, os, json, re, time, socket, urllib.request
 from html.parser import HTMLParser
 from urllib.parse import urlsplit, parse_qs
 
@@ -42,9 +42,9 @@ def run() -> bool:
 
     try:
         # 2. Fetch JS
-        resp = urllib.request.urlopen(f'http://127.0.0.1:{http_port}/app.js?v=52', timeout=5)
+        resp = urllib.request.urlopen(f'http://127.0.0.1:{http_port}/app.js?v=59', timeout=5)
         js = resp.read().decode('utf-8')
-        resp = urllib.request.urlopen(f'http://127.0.0.1:{http_port}/style.css?v=52', timeout=5)
+        resp = urllib.request.urlopen(f'http://127.0.0.1:{http_port}/style.css?v=59', timeout=5)
         css = resp.read().decode('utf-8')
         # state 已拆到 core.js（ESM 共享原语层），中转状态字段的断言跟着走。
         resp = urllib.request.urlopen(f'http://127.0.0.1:{http_port}/core.js', timeout=5)
@@ -207,7 +207,7 @@ def run() -> bool:
             ('file ops inner class', '.file-ops-inner' in css),
             ('cmd-input flex:0 0 auto', 'flex: 0 0 auto' in css),
             ('cmd-input min-height 34px', 'min-height: 34px' in css),
-            ('cmd-input max-height 50vh', '50vh' in css),
+            ('cmd-input max-height 500px', bool(re.search(r'\.terminal-cmd-input\s*\{[^}]*max-height:\s*500px', css))),
             ('terminal-cell defined', '.terminal-cell' in css),
             ('cell flex column', 'flex-direction: column' in css.split('.terminal-cell')[1].split('}')[0] if '.terminal-cell' in css else True),
             ('xterm flex:1 1 0', 'flex: 1 1 0' in css),
@@ -263,7 +263,7 @@ def run() -> bool:
             print(f'  {"PASS" if p else "FAIL"}  {n}')
             if not p: ok = False
 
-        # 5. urlopen check: look for v=51 or a random cache-bust pattern in HTML
+        # 5. urlopen check: check that the served asset URLs share a cache-bust value
         resp = urllib.request.urlopen(f'http://127.0.0.1:{http_port}/', timeout=5)
         html = resp.read().decode('utf-8')
         resources = _Resources()
@@ -274,7 +274,8 @@ def run() -> bool:
             ('app.js?v= referenced', 'app.js?v=' in html),
             ('style.css?v= referenced', 'style.css?v=' in html),
             ('v= references match', len(main_urls) == 2 and {url.path for url in main_urls} == {'app.js', 'style.css'}
-             and all(parse_qs(url.query).get('v') for url in main_urls)),
+             and len({tuple(parse_qs(url.query).get('v', [])) for url in main_urls}) == 1
+             and all(parse_qs(url.query).get('v', [''])[0].isdigit() for url in main_urls)),
             ('应用版本正确注入', f"const APP_VERSION = '{APP_VERSION}';" in html and '__APP_VERSION__' not in html),
             ('WS_PORT injected', 'WS_PORT' in html and '__WS_PORT__' not in html),
             ('layout reset button', 'layout-reset-btn' in html),

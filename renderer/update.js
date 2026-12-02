@@ -185,7 +185,7 @@
     if (!report.notes) return;
     const overlay = elem('div', 'cmd-edit-overlay');
     overlay.innerHTML = `
-      <div class="about-dialog app-update-notes">
+      <div class="dm-dialog about-dialog app-update-notes">
         <h3>DevMux v${report.latest} 更新说明</h3>
         <pre class="app-update-notestext"></pre>
         <div class="about-btns"><button class="about-close primary">关闭</button></div>

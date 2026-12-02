@@ -80,7 +80,57 @@ def worker(output):
                         assert manager.plugins.running[identifier].process.poll() is None
                         manager.plugins.dispatch('disable',{'id':identifier})
                         checked.append(identifier)
-                    result.update(success=True,plugins=checked,outsideMain=True,negativeCoordinates=True,osClosePreservesBackend=True)
+                    # 从机列表只替换测试数据，窗口创建、子窗接入和页面状态走真实 WebView2。
+                    root.evaluate_js('''
+                      const pluginTarget = 'computer:test-slave';
+                      const originalCall = window.callWS;
+                      window.callWS = (type, payload, timeout) => {
+                        if(type === 'extension-tool' && payload.action === 'targets')
+                          return Promise.resolve({success:true,data:{targets:[
+                            {local:true,target:'computer:local',label:'本机',online:true},
+                            {local:false,target:pluginTarget,label:'测试从机',online:true,role:'slave'}
+                          ]}});
+                        if(type === 'plugin-manager' && payload.action === 'list' && payload.target === pluginTarget)
+                          return Promise.resolve({success:true,data:{plugins:[
+                            {id:'remote-probe',name:'测试插件',version:'1',enabled:true,frontend:true,remoteAllowed:true,remoteCapable:true}
+                          ]}});
+                        return originalCall(type, payload, timeout);
+                      };
+                      window.PluginIntegration.refresh();
+                    ''')
+                    selector = "[data-plugin-menu=remote-probe][data-plugin-target='computer:test-slave']"
+                    wait(lambda:root.evaluate_js('!!document.querySelector('+json.dumps(selector)+')'))
+                    for fail in (False, True):
+                        started, release = threading.Event(), threading.Event()
+                        def load(*args):
+                            started.set()
+                            if not release.wait(20):
+                                raise RuntimeError('测试尚未允许返回远程页面')
+                            if fail:
+                                raise RuntimeError('从机拒绝测试插件页面')
+                            return {'id':'remote-probe','tool':'remote-probe','html':'<!doctype html><title>Remote test</title>'}
+                        with patch.object(manager.agent,'resolve',return_value={'local':False,'nodeId':'test-slave'}), patch('remote_plugins.frontend',side_effect=load):
+                            try:
+                                root.evaluate_js('document.querySelector('+json.dumps(selector)+').click()')
+                                wait(lambda:started.is_set())
+                                wait(lambda:next((r for r in manager.desktop_terminals.records.values() if r.get('native')),None))
+                                child=next(r['native'] for r in manager.desktop_terminals.records.values())
+                                assert child.evaluate_js("document.getElementById('message').textContent.includes('正在打开')")
+                                assert not release.is_set()
+                                release.set()
+                                if fail:
+                                    wait(lambda:child.evaluate_js("document.getElementById('message')?.textContent.includes('从机拒绝测试插件页面')"))
+                                else:
+                                    wait(lambda:child.evaluate_js("document.body.dataset.pluginReady==='true'"))
+                                assert not manager.plugins.store.list() or all(
+                                    p['id'] != 'remote-probe' for p in manager.plugins.store.list())
+                                child.destroy()
+                                wait(lambda:not manager.desktop_terminals.records)
+                                wait(lambda:not root.evaluate_js("window.PluginIntegration.isOpen('remote-probe')"))
+                            finally:
+                                release.set()
+                    result.update(success=True,plugins=checked,outsideMain=True,negativeCoordinates=True,
+                                  osClosePreservesBackend=True,remoteWindowBeforePage=True,remoteErrorVisible=True)
                 except Exception as exc:result.update(success=False,error=repr(exc),traceback=traceback.format_exc())
                 finally:
                     Path(output).write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')

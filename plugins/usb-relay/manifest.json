@@ -1,7 +1,7 @@
 {
   "id": "usb-relay",
   "name": "USB 继电器",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "backend": "main.py",
   "frontend": "index.html",

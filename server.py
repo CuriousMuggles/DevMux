@@ -187,6 +187,21 @@ def _env_flag(name: str, default: bool = False) -> bool:
 LOCAL_DEVICES_ENABLED = not _env_flag('DEVMUX_NO_LOCAL_DEVICES',
                                       _env_flag('ADB_MANAGER_NO_LOCAL_DEVICES'))
 
+
+def _env_compact(name: str = 'DEVMUX_UI_COMPACT') -> bool:
+    """D-4 交互开关：默认启用新交互，只有精确 '0' 退回旧路径。
+
+    未设置 / 非法值一律回落默认（启用），与 renderer/ui-state.js 的
+    isCompactEnabled 判定保持一致。前端只认 '0' / '1'。
+    """
+    raw = (os.environ.get(name) or '').strip()
+    return raw != '0'
+
+
+# 前端设计的新交互（紧凑工具栏 / 终端区右键菜单）开关。阶段 1 只注入开关值，
+# 具体交互在阶段 5 落地；=0 时前端读取到 0，可一键退回旧常驻工具栏 + 右键粘贴。
+UI_COMPACT = _env_compact()
+
 # Set at startup so the frontend can read the actual WebSocket port
 _WS_PORT = WS_PORT
 
@@ -206,15 +221,17 @@ class CustomHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         cb = str(random.randint(100000, 999999))
-        if self.path.startswith('/?_t=') or self.path == '/' or self.path == '/index.html' or self.path.split('?',1)[0] in ('/desktop-terminal.html', '/desktop-plugin.html'):
+        request_path = self.path.split('?', 1)[0]
+        if request_path in ('/', '/index.html', '/desktop-terminal.html', '/desktop-plugin.html'):
             # Serve index.html with actual WebSocket port injected
-            page = self.path.split('?', 1)[0].lstrip('/')
+            page = request_path.lstrip('/')
             idx_path = os.path.join(RENDERER_DIR, page if page in ('desktop-terminal.html', 'desktop-plugin.html') else 'index.html')
             if os.path.exists(idx_path):
                 with open(idx_path, 'r', encoding='utf-8') as f:
                     html = f.read()
                 html = html.replace('__WS_PORT__', str(_WS_PORT))
                 html = html.replace('__APP_VERSION__', APP_VERSION)
+                html = html.replace('__UI_COMPACT__', '1' if UI_COMPACT else '0')
                 # 按值匹配会漏掉版本号不同的资源（app.js 与 style.css 就不是同一个号），
                 # 这里对所有 ?...v=<数字> 统一替换，避免新增资源忘了改常量。
                 html = re.sub(r'(\?[^"\']*?\bv=)\d+', lambda m: f'{m.group(1)}{cb}', html)

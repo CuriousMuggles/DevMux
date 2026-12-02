@@ -72,11 +72,12 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         self.manager.plugins=SimpleNamespace(dispatch=dispatch)
         self.manager.relay=object()
         self.manager.agent=SimpleNamespace(resolve=lambda target,kind:{'local':False,'nodeId':target})
-        with patch('remote_plugins.frontend',return_value={'id':'relay','tool':'relay','html':'<!doctype html>'}):
+        with patch('remote_plugins.frontend',side_effect=AssertionError('window creation waits for remote page')) as frontend:
             for target in ('computer:a','computer:b'):
                 await self.service.handle(self.owner,dict(type='desktop-terminal-open',view='plugin',key='plugin:relay',title='Relay',target=target))
             with self.assertRaises(ValueError):
                 await self.service.handle(self.owner,dict(type='desktop-terminal-open',view='plugin',key='plugin:relay',title='Relay',target='computer:a'))
+        frontend.assert_not_called()
         dispatch.assert_not_called()
         dispatch.side_effect=None;dispatch.return_value=[{'id':'relay','tool':'relay','enabled':True}]
         await self.service.handle(self.owner,dict(type='desktop-terminal-open',view='plugin',key='plugin:relay',title='Local'))

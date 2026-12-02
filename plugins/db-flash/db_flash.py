@@ -5,6 +5,8 @@ import copy
 import threading
 import uuid
 import os
+import re
+import shlex
 import sys
 import shutil
 import subprocess
@@ -118,6 +120,37 @@ def _read_text(path):
         return path.read_text(encoding='utf-8', errors='ignore')
     except OSError:
         return ''
+
+
+def _prepare_spl_args(root, platform):
+    defaults = platform.prepare_spl_args
+    vendor = defaults[defaults.index('-v') + 1].casefold()
+    expected = {'-i': platform.prepare_spl.casefold(),
+                '-m': 'bootrom_download', '-v': vendor}
+    candidates = set()
+    for line in _read_text(root / 'flash_all.sh').splitlines():
+        try:
+            args = [part.strip("'\"").casefold() for part in shlex.split(line, comments=True, posix=False)]
+        except ValueError:
+            continue
+        if args[:1] == ['cmd']:
+            args = args[1:]
+        if (len(args) < 2 or args[0] not in ('python', 'python.exe', 'python3') or
+                args[1].replace('\\', '/').removeprefix('./') != 'scripts/download_image.py'):
+            continue
+        options = dict(zip(args[2::2], args[3::2]))
+        if not all(options.get(key, '').replace('\\', '/').removeprefix('./') == value
+                   for key, value in expected.items()):
+            continue
+        pids = options.get('-u', '')
+        if re.fullmatch(r'0x[0-9a-f]{1,4}(?:,0x[0-9a-f]{1,4})*', pids):
+            candidates.add(pids)
+    if len(candidates) > 1:
+        raise ValueError('固化包中存在多个不同的 SPL USB PID 列表，请核对 flash_all.sh')
+    if not candidates:
+        return defaults
+    pid_index = defaults.index('-u') + 1
+    return (*defaults[:pid_index], candidates.pop(), *defaults[pid_index + 1:])
 
 
 def detect_platform(root):
@@ -311,7 +344,7 @@ def build_plan(arguments):
         uboot = _image(str(root / platform.prepare_uboot), '.bin')
         script = str(root / 'scripts/download_image.py')
         add('prepare-spl', '临时下载 SPL，等待开发板复位',
-            (python, script, '-i', spl, '-m', 'bootrom_download', '-d', '0', *platform.prepare_spl_args), spl)
+            (python, script, '-i', spl, '-m', 'bootrom_download', '-d', '0', *_prepare_spl_args(root, platform)), spl)
         add('prepare-uboot', '临时下载烧写用 U-Boot',
             (python, script, '-i', uboot, '-m', 'bootrom_download', '-d', '0', *platform.prepare_uboot_args), uboot)
     add('verify-mode', '设置原脚本的镜像校验模式', fb + ('oem', 'run:im_verify set none'))

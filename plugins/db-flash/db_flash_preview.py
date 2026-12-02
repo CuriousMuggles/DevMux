@@ -9,14 +9,21 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import websockets
-from db_flash import DBFlashService, SimulationExecutor
 
 ROOT = Path(__file__).resolve().parent
+# 预览页与打包走同一套内联逻辑，SDK 样式与 token 都从 plugin_assets 来，
+# 否则独立预览里的 var(--bg-panel) 全部解析不到，看起来和正式包不一样。
+sys.path.insert(0, str(ROOT.parents[1]))
+
+from plugin_assets import build_frontend  # noqa: E402  (须先补好 ROOT.parent)
+from db_flash import DBFlashService, SimulationExecutor  # noqa: E402
+
 RENDERER = ROOT
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -60,8 +67,15 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == '/':
-            self.path = '/db-flash-preview.html'
+        if path in ('/', '/db-flash-preview.html'):
+            body = build_frontend(RENDERER, 'db-flash-preview.html')
+            body = body.replace('__DB_FLASH_WS_PORT__', str(self.ws_port)).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == '/db-flash-preview.js':
             body = (RENDERER / 'db-flash-preview.js').read_text(encoding='utf-8-sig')
             body = body.replace('__DB_FLASH_WS_PORT__', str(self.ws_port)).encode('utf-8')

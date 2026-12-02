@@ -62,7 +62,7 @@
       clone.querySelectorAll('script').forEach(e=>e.remove());
       const h=histories.get(this.key);
       this.publish({kind:'snapshot',html:clone.outerHTML,initial,controlRevision:this.controlRevision||0,controls:Object.fromEntries(controls.map(e=>[e.dataset.desktopControl,{value:e.value,checked:e.checked,disabled:e.disabled,selectionStart:e.selectionStart,selectionEnd:e.selectionEnd}])),
-        readonly:t.term.options.disableStdin,fontSize:t.term.options.fontSize,theme:t.term.options.theme,cols:t.term.cols,rows:t.term.rows,
+        readonly:t.term.options.disableStdin,fontSize:t.term.options.fontSize,theme:t.term.options.theme,cols:t.term.cols,rows:t.term.rows,uiCompact:!!state.uiCompact,
         ...(initial?{history:h?.chunks.map(base64)||[],seq:h?.seq||0,dropped:h?.dropped||false}:{})});
     }
     raise(){if(this.windowId)sendWS({type:'desktop-terminal-raise',windowId:this.windowId});else{selectActiveDevice(this.key);applyLayout(state.layout);}}

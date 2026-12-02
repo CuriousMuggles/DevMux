@@ -1,7 +1,7 @@
 """应用版本与桌面标题；不用于中转或 MCP 协议协商。"""
 
-APP_VERSION = '3.2.4'
-FILE_VERSION = (3, 2, 4, 0)
+APP_VERSION = '3.3.0'
+FILE_VERSION = (*map(int, APP_VERSION.split('.')), 0)
 APP_TITLE = f'DevMux v{APP_VERSION}'
 
 

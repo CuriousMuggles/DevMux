@@ -92,6 +92,47 @@ class RemotePluginTests(unittest.TestCase):
             with self.assertRaises(PermissionError):frontend(local,None,'slave','usb-relay')
         self.assertEqual(len(list((local.store.root/'.frontend-cache').rglob('*.html'))),1)
 
+    def test_frontend_cache_long_paths_and_filesystem_failure(self):
+        import hashlib
+        from types import SimpleNamespace
+        from remote_plugins import frontend
+
+        raw = b'<!doctype html><title>Test page</title>'
+        digest = hashlib.sha256(raw).hexdigest()
+        key = hashlib.sha256(b'slave\0relay').hexdigest()
+        info = {'id':'relay', 'apiVersion':1, 'sha256':digest, 'size':len(raw)}
+        plugin_root = self.root / 'deep-parent' / ('p' * max(1, 119 - len(str(self.root))))
+        host = SimpleNamespace(store=SimpleNamespace(root=plugin_root))
+        folder = plugin_root / '.frontend-cache'
+        legacy = folder / key / (digest + '.html')
+        new = folder / (key + '.html')
+        self.assertGreater(len(str(legacy)), 260)
+        self.assertLess(len(str(new)), 260)
+
+        def transport(controller, node, tool, action, args, **kwargs):
+            return {'success':True, 'data':info if action == 'frontend-info'
+                    else {'data':base64.b64encode(raw).decode()}}
+
+        with patch('remote_plugins.remote_call', side_effect=transport) as rpc:
+            with patch('remote_plugins.os.replace', side_effect=FileNotFoundError('无法移动缓存文件')):
+                self.assertEqual(frontend(host, None, 'slave', 'relay')['html'], raw.decode())
+                self.assertEqual(list(folder.iterdir()), [])
+            self.assertEqual(frontend(host, None, 'slave', 'relay')['html'], raw.decode())
+            self.assertEqual(new.read_bytes(), raw)
+            rpc.reset_mock()
+            self.assertEqual(frontend(host, None, 'slave', 'relay')['html'], raw.decode())
+            self.assertEqual([call.args[3] for call in rpc.call_args_list], ['frontend-info'])
+
+            legacy_root = self.root / 'legacy-host'
+            legacy_host = SimpleNamespace(store=SimpleNamespace(root=legacy_root))
+            legacy_file = legacy_root / '.frontend-cache' / key / (digest + '.html')
+            legacy_file.parent.mkdir(parents=True)
+            legacy_file.write_bytes(raw)
+            rpc.reset_mock()
+            self.assertEqual(frontend(legacy_host, None, 'slave', 'relay')['html'], raw.decode())
+            self.assertEqual([call.args[3] for call in rpc.call_args_list], ['frontend-info'])
+            self.assertEqual((legacy_file.parent.parent / (key + '.html')).read_bytes(), raw)
+
     def test_frontend_digest_and_connection_are_validated(self):
         from remote_plugins import frontend
         info={'id':'relay','apiVersion':1,'size':3,'sha256':'0'*64}

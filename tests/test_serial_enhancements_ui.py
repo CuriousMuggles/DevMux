@@ -203,8 +203,9 @@ def check(endpoint, manager):
                     command('Emulation.setDeviceMetricsOverride',{'width':width,'height':800,'deviceScaleFactor':1,'mobile':False})
                     command('Runtime.evaluate',{'expression':"selectActiveDevice(ep.dataset.key);setLayout('single');true"})
                     time.sleep(.2)
-                    result=command('Runtime.evaluate',{'expression':"document.documentElement.scrollWidth<=innerWidth && ep.querySelector('.serial-terminal-host').clientHeight>=48",'returnByValue':True})
-                    assert result['result']['value'],'展开工具栏挤占终端或窄屏溢出'
+                    result=command('Runtime.evaluate',{'expression':"({viewport:innerWidth,page:document.documentElement.scrollWidth,output:ep.querySelector('.serial-terminal-host').clientHeight})",'returnByValue':True})
+                    size=result['result']['value']
+                    assert size['page']<=size['viewport'] and size['output']>=48, f'展开工具栏挤占终端或窄屏溢出: {size}'
                     shot=command('Page.captureScreenshot',{'format':'png'})
                     (evidence/f'ui-{width}.png').write_bytes(base64.b64decode(shot['data']))
             # 主界面断连后，传输所属接入释放，后台线程与临时文件结束。

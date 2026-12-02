@@ -24,7 +24,7 @@ window.SerialShortcuts = function(panel, send, message) {
   function edit(title, fields, accept, remove) {
     if (dialog) dialog.remove();
     dialog = document.createElement('div'); dialog.className = 'cmd-edit-overlay serial-shortcut-dialog';
-    const box = document.createElement('div'); box.className = 'cmd-edit-dialog';
+    const box = document.createElement('div'); box.className = 'dm-dialog cmd-edit-dialog';
     const heading = document.createElement('h3'); heading.textContent = title; box.appendChild(heading);
     const inputs = fields.map(([label, value, multiline]) => {
       const text = document.createElement('label'); text.textContent = label;

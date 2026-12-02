@@ -178,7 +178,7 @@
         menu.onclick=()=>execute(async()=>{document.getElementById('tools-menu').style.display='none';
           if(plugin.remoteTarget&&(!plugin.enabled||!plugin.remoteAllowed)){targetSelect.value=plugin.remoteTarget;managementFloating.show();throw Error('请在从机开启插件的「允许主控使用」');}
           await launch(plugin);
-        });
+        }, false, true);
         menu.onkeydown=event=>{if(event.key==='Enter')menu.click();};container.append(menu);
       }
     }
@@ -195,7 +195,16 @@
     }catch(error){popup?.close();throw error;}
     finally{opening.delete(key);}
   }
-  async function execute(fn, keepStatus = false) { try {status.textContent='处理中…';await fn();if(!keepStatus)status.textContent='';} catch(e) {status.textContent=e.message;} }
+  async function execute(fn, keepStatus = false, reportError = false) {
+    try {
+      status.textContent='处理中…';
+      await fn();
+      if(!keepStatus)status.textContent='';
+    } catch(e) {
+      status.textContent=e.message;
+      if(reportError && !managementFloating.visible)showToast('error','打开插件失败',e.message);
+    }
+  }
   async function open(plugin,popup) {
     const key=windowKey(plugin);
     if (windows.has(key)) {sendWS({type:'desktop-terminal-raise',windowId:windows.get(key).windowId});windows.get(key).popup?.focus();return;}

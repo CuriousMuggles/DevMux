@@ -119,6 +119,104 @@ let results = [];
   record('上传/下载/编辑/日志/快捷指令按钮齐全', fileButtons.length === 5, fileButtons.length);
   record('两个设备标签已创建', all('#device-tabs .device-tab').length === 2);
 
+  if (state.uiCompact) {
+    const terminal = Object.values(state.terminals).find(t => t.panel === panel);
+    const toolbar = first('.cell-toolbar', panel);
+    const output = first('.terminal-xterm', panel);
+    const clipboard = navigator.clipboard;
+    const readText = clipboard.readText;
+    const selection = terminal.term.getSelection;
+    try {
+      clipboard.readText = async () => 'echo clipboard-probe';
+      terminal.term.getSelection = () => 'echo clipboard-probe';
+      const openMenu = () => {
+        output.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, clientX:30, clientY:60}));
+        return waitFor(() => first('.terminal-context-menu'));
+      };
+      const paste = (await openMenu()).firstElementChild;
+      await waitFor(() => !paste.disabled);
+      let calls = 0;
+      const originalPaste = terminal.term.paste;
+      terminal.term.paste = () => calls++;
+      try {
+        output.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, ctrlKey:true}));
+        await sleep(80);
+        record('选区与剪贴板相同时 Ctrl+右键直粘保护生效', calls === 0);
+        paste.click();
+        await waitFor(() => calls === 1);
+        record('主动点菜单可以粘贴当前选区复制的内容', calls === 1);
+        terminal.term.getSelection = () => '';
+        output.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, ctrlKey:true}));
+        await waitFor(() => calls === 2);
+        record('Ctrl+右键直达 xterm 粘贴', calls === 2);
+      } finally {
+        terminal.term.paste = originalPaste;
+      }
+      record('紧凑工具条节点保留且隐藏', !!toolbar && !visible(toolbar));
+      const menu = await openMenu();
+      click(all('.terminal-context-item', menu).find(button => button.textContent === '文件上传'));
+      await waitFor(() => toolbar.classList.contains('as-dialog'));
+      record('上传从右键打开对话框并显示工具条', toolbar.classList.contains('dm-dialog') && visible(toolbar));
+      const originalHeight = panel.style.height;
+      panel.style.height = '110px';
+      try {
+        click(first('.fo-browse-local', toolbar));
+        const choices = all('.fo-local-picker-menu button', toolbar);
+        const hit = choices.map(button => {
+          const area = button.getBoundingClientRect();
+          return document.elementFromPoint(area.x + area.width / 2, area.y + area.height / 2) === button;
+        });
+        record('110px 短面板的上传文件和文件夹入口无需滚动即可点击',
+          choices.length === 2 && hit.every(Boolean), hit);
+      } finally {
+        panel.style.height = originalHeight;
+      }
+      click(first('.fo-close', toolbar));
+      await waitFor(() => !visible(toolbar));
+    } finally {
+      clipboard.readText = readText;
+      terminal.term.getSelection = selection;
+    }
+  } else {
+    record('关闭紧凑模式恢复常驻工具条', visible(first('.cell-toolbar', panel)));
+  }
+
+  const broadcastReceivers = Object.values(state.terminals).filter(t => typeof t.nativeInput === 'function');
+  if (broadcastReceivers.length >= 2) {
+    const writes = [];
+    const originals = broadcastReceivers.map(t => ({
+      input: t.nativeInput, history: t._cmdHistory, historyIndex: t._cmdHistoryIdx,
+    }));
+    const uiStateKey = 'devmux-ui-state-v1';
+    const savedState = localStorage.getItem(uiStateKey);
+    try {
+      broadcastReceivers.forEach((t, index) => {
+        t.nativeInput = data => {
+          writes.push([index, data]);
+          return index !== 0;
+        };
+      });
+      openBroadcastDialog();
+      const dialog = first('#broadcast-dialog');
+      const input = first('#broadcast-text');
+      record('广播打开时显示目标数量', !dialog.hidden && first('#broadcast-hint').textContent.includes(broadcastReceivers.length));
+      input.value = 'echo broadcast-probe';
+      input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
+      record('广播每个目标只投递一次且隔离单设备失败',
+        dialog.hidden && writes.length === broadcastReceivers.length &&
+        writes.every(([index, data], position) => index === position && data === 'echo broadcast-probe\n') &&
+        all('.toast').some(el => el.textContent.includes('失败 1 台')));
+    } finally {
+      broadcastReceivers.forEach((t, index) => {
+        t.nativeInput = originals[index].input;
+        t._cmdHistory = originals[index].history;
+        t._cmdHistoryIdx = originals[index].historyIndex;
+      });
+      if (savedState === null) localStorage.removeItem(uiStateKey);
+      else localStorage.setItem(uiStateKey, savedState);
+    }
+  }
+
   // 终端输入和窗口布局
   const cmd = first('.terminal-cmd-textarea', panel);
   fill(cmd, 'echo ui-self-test');
@@ -260,7 +358,15 @@ let results = [];
   click(first('.fo-close', fileOps));
 
   // 独立的设备文件编辑器。
-  click(fileButtons[2]);
+  if (state.uiCompact) {
+    first('.terminal-xterm', panel).dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, clientX:30, clientY:60}));
+    const edit = await waitFor(() => first('[data-menu-id="tool-edit"]'));
+    record('本机 ADB 右键编辑入口可用', !edit.disabled);
+    click(edit);
+    await waitFor(() => first('.cell-toolbar', panel).classList.contains('as-dialog'));
+  } else {
+    click(fileButtons[2]);
+  }
   const editOps = first('.edit-file-ops', panel);
   record('编辑设备文件表单可打开', visible(editOps));
   click(first('.edit-browse', editOps));
@@ -464,6 +570,16 @@ let results = [];
   };
   handleWSMessage({type: 'devices-updated', devices: [...savedDevices, remoteDevice], knownKeys: [...savedKeys, remoteKey]});
   const remotePanel = state.terminals[remoteKey].panel;
+  if (state.uiCompact) {
+    first('.terminal-xterm', remotePanel).dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, clientX:30, clientY:60}));
+    const edit = await waitFor(() => first('[data-menu-id="tool-edit"]'));
+    record('远端 ADB 编辑在菜单显示禁用原因',
+      edit.disabled && edit.getAttribute('aria-disabled') === 'true' &&
+      first('.terminal-context-reason', edit)?.textContent.includes('跨机中转暂不支持'));
+    edit.click();
+    record('远端禁用入口不打开编辑表单', !visible(first('.edit-file-ops', remotePanel)));
+    document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
+  }
   record('远端设备使用机器名 / 部署标识', remotePanel.querySelector('.header-title').textContent.includes('设备计算机 / team-old')
     && !remotePanel.textContent.includes('internal-route-2'));
   remoteDevice.relay = {...remoteDevice.relay, deploymentId: 'test'};

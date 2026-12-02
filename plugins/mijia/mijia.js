@@ -19,7 +19,7 @@
   let epoch = 0;
   const visible = () => floating.visible;
   let refreshEpoch = 0, refreshTimer = null, refreshing = false, operationPending = false;
-  let autoRefresh = false, refreshQueued = false;
+  let autoRefresh = false, refreshQueued = false, checkingLogin = false;
   const call = (action, args = {}) => DevMuxPlugin.request('plugin', {action, arguments:args}, action === 'snapshot' ? 180000 : 45000);
   const note = text => { $('.mijia-note').textContent = text; };
   function stopRefresh() { autoRefresh = false; refreshQueued = false; ++refreshEpoch; clearTimeout(refreshTimer); }
@@ -124,8 +124,23 @@
   $('.mijia-close').addEventListener('click', () => {stopRefresh();cancel();DevMuxPlugin.close();});
   $('.mijia-cancel').addEventListener('click', cancel);
   $('.mijia-login').addEventListener('click', login);
-  $('.mijia-refresh').addEventListener('click', () => { if (autoRefresh) refresh(true); else note('请先扫码登录'); });
-  $('.mijia-logout').addEventListener('click', async () => { stopRefresh(); cancel(); const r=await call('logout'); $('.mijia-grid').replaceChildren(); note(r.success ? '已清除本机登录信息' : r.output); });
-  DevMuxPlugin.onDispose(()=>{++epoch;stopRefresh();});
+  $('.mijia-refresh').addEventListener('click', () => { if (autoRefresh) refresh(true); else start(); });
+  $('.mijia-logout').addEventListener('click', async () => { stopRefresh(); cancel(); const r=await call('logout'); $('.mijia-grid').replaceChildren(); note(r.success ? '已退出本机米家共享登录' : r.output); });
+  const loginTimer = setInterval(async () => {
+    if (!visible() || !autoRefresh || refreshing || operationPending || checkingLogin) return;
+    checkingLogin = true;
+    const current = epoch;
+    try {
+      const result = await call('status');
+      if (epoch === current && result.success && !result.data.loggedIn) {
+        stopRefresh();
+        $('.mijia-grid').replaceChildren();
+        note('米家共享登录已退出，请重新扫码');
+      }
+    } finally {
+      checkingLogin = false;
+    }
+  }, 5000);
+  DevMuxPlugin.onDispose(()=>{++epoch;stopRefresh();clearInterval(loginTimer);});
   start();
 })();

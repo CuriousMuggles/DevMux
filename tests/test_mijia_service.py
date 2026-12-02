@@ -11,6 +11,11 @@ from mijia_service import MijiaService, _dpapi
 
 
 class MijiaSecurityTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='mijia-shared-test-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
     def test_windows_locale_uses_protocol_codes(self):
         with tempfile.TemporaryDirectory() as root, mock.patch('locale.getlocale', return_value=('Chinese (Simplified)_China', 'cp936')):
             api = MijiaService(root)._api()
@@ -51,8 +56,43 @@ class MijiaSecurityTests(unittest.TestCase):
             service.call(object(), 'logout', {})
             self.assertFalse(service.path.exists())
 
+    def test_plugin_instances_share_login_migrate_and_sync_logout(self):
+        shared = self.root / 'profile' / 'ADBManager' / 'mijia'
+        first_legacy = self.root / 'first' / 'mijia'
+        second_legacy = self.root / 'second' / 'mijia'
+        owner = object()
+        for legacy, token in ((first_legacy, 'first-test-token'), (second_legacy, 'second-test-token')):
+            legacy.mkdir(parents=True)
+            auth = {'serviceToken':token, 'cUserId':'c', 'ssecurity':'x', 'userId':'u'}
+            (legacy / 'credentials.dat').write_bytes(_dpapi(json.dumps(auth).encode(), True))
+
+        with mock.patch.dict('os.environ', {'LOCALAPPDATA':str(self.root / 'profile')}):
+            first = MijiaService(legacy_root=first_legacy)
+            second = MijiaService(legacy_root=second_legacy)
+            self.assertEqual(first.root, shared)
+            self.assertEqual(second.root, shared)
+            self.assertTrue(first.call(owner, 'status', {})['loggedIn'])
+            cached = second._api()
+            self.assertEqual(cached.auth_data['serviceToken'], 'first-test-token')
+            self.assertEqual((shared / 'credentials.dat').read_bytes(), (first_legacy / 'credentials.dat').read_bytes())
+            second.devices['old'] = {'did':'old'}
+            first.call(owner, 'logout', {})
+            self.assertFalse(second.call(owner, 'status', {})['loggedIn'])
+            self.assertIsNone(second.api)
+            self.assertEqual(second.devices, {})
+            with self.assertRaisesRegex(RuntimeError, '其他实例已更改'):
+                cached._save_auth_data()
+            new_instance = MijiaService(legacy_root=second_legacy)
+            self.assertFalse(new_instance.call(owner, 'status', {})['loggedIn'])
+            self.assertTrue((second_legacy / 'credentials.dat').is_file())
+            api = first._api()
+            api.auth_data = {'serviceToken':'new-test-token','cUserId':'c','ssecurity':'x','userId':'u'}
+            api._save_auth_data()
+            self.assertTrue(second.call(owner, 'status', {})['loggedIn'])
+            self.assertEqual(second._api().auth_data['serviceToken'], 'new-test-token')
+
     def test_owner_and_cancellation_reject_old_generation(self):
-        service = MijiaService()
+        service = MijiaService(self.root / 'isolated')
         owner, other = object(), object()
         service.owner = owner; service.state = 'waiting'; service.qr = 'secret-qr'
         self.assertEqual(service.call(other, 'login-status', {}), {'state':'idle'})
@@ -63,7 +103,7 @@ class MijiaSecurityTests(unittest.TestCase):
         self.assertEqual(service.generation, 1)
 
     def test_qr_login_flow_saves_only_after_confirmation(self):
-        service = MijiaService()
+        service = MijiaService(self.root / 'isolated')
         api = mock.Mock()
         api._get_location.return_value = {'sid':'mijia'}
         api.login_url = 'https://example.invalid/login'
@@ -87,7 +127,7 @@ class MijiaSecurityTests(unittest.TestCase):
         self.assertEqual(session.get.call_args_list[2].args[0], 'https://example.invalid/callback')
 
     def test_switch_checks_capability_and_reads_back(self):
-        service = MijiaService()
+        service = MijiaService(self.root / 'isolated')
         service.devices = {'1': {'did':'1','model':'vendor.light.example','isOnline':True}}
         api=mock.Mock(); api.auth_data_path=Path('spec-cache/auth')
         api.set_devices_prop.return_value={'code':0}
@@ -102,7 +142,7 @@ class MijiaSecurityTests(unittest.TestCase):
             with self.assertRaises(ValueError): service.call(object(),'set-switch',{'did':'1','value':False})
 
     def test_snapshot_batches_and_caches_catalog_and_specs(self):
-        service=MijiaService(); api=mock.Mock(); api.available=True; api.auth_data_path=Path('spec-cache/auth')
+        service=MijiaService(self.root / 'isolated'); api=mock.Mock(); api.available=True; api.auth_data_path=Path('spec-cache/auth')
         api.get_devices_list.return_value=[{'did':'1','name':'灯1','model':'vendor.light.example','isOnline':True},
             {'did':'2','name':'灯2','model':'vendor.light.example','isOnline':True},
             {'did':'3','name':'锁','model':'vendor.lock.example','isOnline':True},
@@ -124,7 +164,7 @@ class MijiaSecurityTests(unittest.TestCase):
             self.assertEqual(failed['devices'],[]);self.assertEqual(failed['unavailable'],2)
 
     def test_high_risk_and_arbitrary_device_denied(self):
-        service = MijiaService()
+        service = MijiaService(self.root / 'isolated')
         service.devices = {'1': {'did':'1','model':'vendor.lock.example','isOnline':True}}
         with self.assertRaises(PermissionError):
             service.call(object(), 'set-switch', {'did':'1','value':True})

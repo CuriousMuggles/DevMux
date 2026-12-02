@@ -7,6 +7,7 @@ import os
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from ctypes import wintypes
 
@@ -39,9 +40,11 @@ def _dpapi(data, protect):
 
 
 class MijiaService:
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, legacy_root=None):
         self.root = Path(root or (Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'ADBManager' / 'mijia'))
         self.path = self.root / 'credentials.dat'
+        self.legacy_root = Path(legacy_root) if legacy_root is not None else None
+        self.credential_blob = None
         self.lock = threading.RLock()
         self.generation = 0
         self.owner = None
@@ -52,16 +55,75 @@ class MijiaService:
         self.spec_cache = {}
         self.catalog_at = 0
 
-    def _verify_local_path(self):
+    def _verify_local_path(self, root=None):
         if os.name != 'nt':
             raise RuntimeError('米家凭据保护仅支持 Windows')
-        resolved = os.path.realpath(str(self.root))
+        resolved = os.path.realpath(str(self.root if root is None else root))
         drive, _ = os.path.splitdrive(resolved)
         if not drive or drive.startswith('\\') or ctypes.windll.kernel32.GetDriveTypeW(drive + '\\') not in (2, 3):
             raise RuntimeError('米家凭据目录必须位于本机磁盘')
 
-    def _api(self, fresh=False):
+    def _read_blob(self):
+        try:
+            return self.path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    @contextmanager
+    def _credential_write_lock(self):
         self._verify_local_path()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._verify_local_path()
+        # 写入、迁移和退出在不同插件宿主进程之间串行化。
+        import msvcrt
+        with (self.root / 'credentials.lock').open('a+b') as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+    def _replace_blob(self, blob):
+        tmp = self.root / ('credentials-' + secrets.token_hex(8) + '.tmp')
+        try:
+            tmp.write_bytes(blob)
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _reset_session(self):
+        self.api = None
+        self.devices = {}
+        self.spec_cache = {}
+        self.catalog_at = 0
+
+    def _credentials(self):
+        self._verify_local_path()
+        blob = self._read_blob()
+        if blob is None and self.legacy_root is not None and self.legacy_root != self.root:
+            try:
+                self._verify_local_path(self.legacy_root)
+                legacy = (self.legacy_root / 'credentials.dat').read_bytes()
+                auth = json.loads(_dpapi(legacy, False))
+                if not isinstance(auth, dict) or not auth:
+                    legacy = None
+            except (OSError, RuntimeError, ValueError):
+                legacy = None
+            if legacy:
+                with self._credential_write_lock():
+                    blob = self._read_blob()
+                    if blob is None:
+                        self._replace_blob(legacy)
+                        blob = legacy
+        if blob != self.credential_blob:
+            self._reset_session()
+            self.credential_blob = blob
+        return blob
+
+    def _api(self, fresh=False):
+        blob = self._credentials()
         if not fresh and self.api is not None:
             return self.api
         # 该库在调试级别输出认证数据，运行时关闭其日志。
@@ -121,20 +183,16 @@ class MijiaService:
             def _save_auth_data(self):
                 payload = json.dumps(self.auth_data, ensure_ascii=False).encode('utf-8')
                 encrypted = _dpapi(payload, True)
-                service._verify_local_path()
-                service.root.mkdir(parents=True, exist_ok=True)
-                service._verify_local_path()
-                tmp = service.root / ('credentials-' + secrets.token_hex(8) + '.tmp')
-                try:
-                    tmp.write_bytes(encrypted)
-                    os.replace(tmp, service.path)
-                finally:
-                    if tmp.exists():
-                        tmp.unlink()
+                with service._credential_write_lock():
+                    if service._read_blob() != self.credential_blob:
+                        raise RuntimeError('其他实例已更改米家登录，请刷新后重试')
+                    service._replace_blob(encrypted)
+                    self.credential_blob = service.credential_blob = encrypted
         # 不读取库默认的明文 auth.json。
         api = ProtectedAPI(str(self.root / ('unused-' + secrets.token_hex(16))))
-        if self.path.exists():
-            api.auth_data = json.loads(_dpapi(self.path.read_bytes(), False))
+        api.credential_blob = blob
+        if blob:
+            api.auth_data = json.loads(_dpapi(blob, False))
             # 重新生成可能包含旧 Windows 区域名称的客户端标识。
             api.auth_data.pop('ua', None)
             api._init_session()
@@ -210,7 +268,7 @@ class MijiaService:
         if cached and time.monotonic() - cached[0] < 3600:
             return dict(cached[1])
         from mijiaAPI.devices import get_device_info
-        info = get_device_info(model, cache_path=api.auth_data_path.parent)
+        info = get_device_info(model, cache_path=self.legacy_root or api.auth_data_path.parent)
         prop = next((p for p in info.get('properties', []) if p.get('name') == 'on'), None)
         if not prop or prop.get('type') != 'bool' or 'r' not in prop.get('rw','') or 'w' not in prop.get('rw',''):
             raise ValueError('设备未提供可读写的电源开关')
@@ -231,11 +289,18 @@ class MijiaService:
         if action == 'logout':
             with self.lock:
                 self.generation += 1; self.owner = None; self.qr = None; self.state = 'idle'
-                self.api = None; self.devices = {}; self.spec_cache = {}; self.catalog_at = 0
-                try: self.path.unlink()
-                except FileNotFoundError: pass
+                with self._credential_write_lock():
+                    if self.legacy_root is not None:
+                        # 空文件记住已退出，避免其他实例的旧凭据下次被重新迁移。
+                        self._replace_blob(b'')
+                    else:
+                        self.path.unlink(missing_ok=True)
+                self.credential_blob = b'' if self.legacy_root is not None else None
+                self._reset_session()
             return {'state':'idle'}
-        if action == 'status': return {'loggedIn':self.path.exists()}
+        if action == 'status':
+            with self.lock:
+                return {'loggedIn':bool(self._credentials())}
         if action == 'snapshot':
             with self.lock:
                 api = self._api()
@@ -276,9 +341,9 @@ class MijiaService:
                     'unavailable':unavailable}
         if action in ('read-switch','set-switch'):
             with self.lock:
+                api = self._api()
                 item = self.devices.get(str(args.get('did','')))
                 if not item or not item.get('isOnline'): raise ValueError('设备不存在或已离线，请刷新')
-                api = self._api()
                 spec = self._switch_spec(api, item)
                 query = {'did':str(item['did']), **spec}
                 if action == 'set-switch':

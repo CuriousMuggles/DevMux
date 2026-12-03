@@ -38,7 +38,7 @@ def build_official_plugins(dist_directory):
         version = manifest['version']
         if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_' for c in version):
             raise ValueError('Invalid plugin version: ' + version)
-        target = output / f'{identifier}-{version}.dmp'
+        target = (output / f'{identifier}-{version}.dmp').resolve()
         existing = os.environ.get('DEVMUX_MIJIA_RELEASE_PACKAGE') if identifier == 'mijia' else None
         packages.append(_reuse_mijia_package(source, manifest, target, existing)
                         if existing else pack(source, target))

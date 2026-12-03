@@ -485,11 +485,18 @@ export function updateRelayStatusUi() {
       badge.textContent = '';
     } else {
       badge.hidden = false;
-      const classes = ['status-relay', relayStateClass(status)];
+      const lightState = relayStateClass(status);
+      const classes = ['status-relay', lightState];
       badge.className = classes.filter(Boolean).join(' ');
-      badge.textContent = `${status.roleLabel || ''} ${status.machineName || ''}｜${relayVisibleState(status)}`
+      const dot = document.createElement('span');
+      dot.className = 'relay-status-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      const lightColor = { ok: '--success', warn: '--warn', bad: '--error' };
+      dot.style.backgroundColor = `var(${lightColor[lightState] || '--text-dim'})`;
+      const text = `${status.roleLabel || ''} ${status.machineName || ''}｜${relayVisibleState(status)}`
         + (status.role === 'master' && paired.length > 1 ? `｜已连接 ${connectedCount} / 待处理 ${waitingCount} / 离线 ${offlineCount}` : '')
         + (served.length ? `｜被控 ${served.length}` : '');
+      badge.replaceChildren(dot, text);
       badge.title = `${relayLightText(status)}。点击查看详细状态`;
       badge.onclick = openRelayConfigDialog;
       badge.setAttribute('role', 'button');

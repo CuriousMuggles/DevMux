@@ -67,7 +67,17 @@ def worker(output):
                     bounds=rect(child);assert bounds['left']>main_bounds['right'],(main_bounds,bounds)
                     child.move(-300,100);assert rect(child)['left']<0,'原生窗口不能移动至负桌面坐标'
                     child.move(main_bounds['right']+80,main_bounds['top']+20)
-                    child.resize(700,500);assert rect(child)['right']-rect(child)['left']<=720
+                    child.resize(700,500)
+                    def resized():
+                        bounds = rect(child)
+                        handle = ctypes.c_void_p(child.native.Handle.ToInt64())
+                        dpi = ctypes.windll.user32.GetDpiForWindow(handle) or 96
+                        expected = round(700 * dpi / 96)
+                        return abs((bounds['right'] - bounds['left']) - expected) <= 20
+                    try:
+                        wait(resized)
+                    except AssertionError as error:
+                        raise AssertionError(f'原生子窗缩放未完成: {rect(child)}') from error
                     child.minimize();wait(lambda:ctypes.windll.user32.IsIconic(ctypes.c_void_p(child.native.Handle.ToInt64())))
                     child.restore();child.maximize();wait(lambda:ctypes.windll.user32.IsZoomed(ctypes.c_void_p(child.native.Handle.ToInt64())))
                     child.restore()

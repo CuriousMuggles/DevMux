@@ -2164,7 +2164,7 @@ body {
 .status-relay.off  { opacity: 0.6; }
 
 /* 两端共用连接灯：红色无有效心跳，黄色在线待连接，绿色验证成功。 */
-.status-relay::before, .relay-link-light::before {
+.relay-status-dot, .relay-link-light::before {
   content: '';
   display: inline-block;
   width: 9px;
@@ -2174,9 +2174,9 @@ body {
   background: var(--text-dim);
   vertical-align: middle;
 }
-.status-relay.bad::before, .relay-link-light.bad::before { background: var(--error); }
-.status-relay.warn::before, .relay-link-light.warn::before { background: var(--warn); }
-.status-relay.ok::before, .relay-link-light.ok::before { background: var(--success); }
+.relay-link-light.bad::before { background: var(--error); }
+.relay-link-light.warn::before { background: var(--warn); }
+.relay-link-light.ok::before { background: var(--success); }
 
 .setting-hint {
   margin: 0 0 8px;

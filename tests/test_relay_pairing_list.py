@@ -63,7 +63,7 @@ def run():
         check('离线且未配对的历史心跳自动退出候选列表', 'stale' not in ids)
         check('无发现来源的已撤销记录不占下拉列表', 'revoked' not in ids)
         check('已确认远端离线仍保留自动重连关系', 'remote-offline' in ids)
-        check('同机同部署多个从机只显示一项', len({'live-1', 'live-2'} & set(ids)) == 1)
+        check('同机同部署多个从机分别显示（每个实例都能单独配对）', {'live-1', 'live-2'} <= set(ids))
         check('注册表和心跳同一实例只显示一次', ids.count('live-1') == 1)
         check('同一实例改名保留在线的新身份', next((v['peerId'] for v in views if v['nodeId'] == 'renamed'), '') == 'renamed-new')
         check('自动清理显示不会删除确认或撤销代次', Path(node.pairing.path).read_bytes() == original

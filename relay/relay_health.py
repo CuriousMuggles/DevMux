@@ -250,6 +250,7 @@ def is_self_ghost(
     *,
     self_fingerprint: str = '',
     self_peer_id: str = '',
+    self_node_id: str = '',
     self_pid: int = 0,
     self_started_at: str = '',
     beat_alive: bool = False,
@@ -276,6 +277,10 @@ def is_self_ghost(
     那是真对端，不能被吞掉 —— 所以两种情况都必须先排除「这就是我现在用的标识」。
     """
     if self_peer_id and beat.peerId == self_peer_id:
+        return False
+    # 实例键不同就是同机另一个实例（例如两个从机窗口），不是本机放弃的旧身份。
+    # 老版本心跳没有实例键时保留原有按指纹/时间兜底的判断。
+    if self_node_id and beat.nodeId and beat.nodeId != self_node_id:
         return False
     if is_own_process_leftover(
         beat, self_fingerprint=self_fingerprint, self_pid=self_pid,
@@ -323,7 +328,7 @@ class _PeerScan(NamedTuple):
 
 
 def _scan_peers(*, peers, self_id, self_fingerprint, self_pid, self_started_at,
-                interval_s, now, server_skew_ms) -> _PeerScan:
+                interval_s, now, server_skew_ms, self_node_id='') -> _PeerScan:
     """判定每个心跳的时效与身份，先分出「谁在线、谁是幽灵」。
 
     ``ghosts`` 是本机自己放弃的旧标识（同机改过「本机标识」留下的残留心跳）；
@@ -350,7 +355,8 @@ def _scan_peers(*, peers, self_id, self_fingerprint, self_pid, self_started_at,
         alive = not beat.is_stale(interval_s, now, skew_ms=skew)
         if is_self_ghost(
             beat, self_fingerprint=self_fingerprint, self_peer_id=self_id,
-            self_pid=self_pid, self_started_at=self_started_at, beat_alive=alive,
+            self_node_id=self_node_id, self_pid=self_pid,
+            self_started_at=self_started_at, beat_alive=alive,
         ):
             ghosts.append(peer_id)
             continue
@@ -360,14 +366,19 @@ def _scan_peers(*, peers, self_id, self_fingerprint, self_pid, self_started_at,
     # 静默的旧标识就不是对端 —— 用户改过「本机标识」的话，旧文件按单写者原则谁也
     # 不会去删，留着它只会让对端列表里多出一台永远离线的「主控」。
     online_by_machine: dict[tuple[str, str], str] = {}
+    online_by_node: dict[str, str] = {}
     for peer_id, beat, online in entries:
-        if online and beat.fingerprint:
-            online_by_machine.setdefault((beat.fingerprint, beat.host), peer_id)
+        if not online or not beat.fingerprint:
+            continue
+        online_by_machine.setdefault((beat.fingerprint, beat.host), peer_id)
+        if beat.nodeId:
+            online_by_node.setdefault(beat.nodeId, peer_id)
     superseded: dict[str, str] = {}
     for peer_id, beat, online in entries:
         if online or not beat.fingerprint:
             continue
-        sibling_id = online_by_machine.get((beat.fingerprint, beat.host))
+        sibling_id = (online_by_node.get(beat.nodeId) if beat.nodeId
+                      else online_by_machine.get((beat.fingerprint, beat.host)))
         if sibling_id and is_superseded_ghost(beat, peers[sibling_id]):
             superseded[peer_id] = sibling_id
 
@@ -584,6 +595,7 @@ def evaluate_health(
     self_fingerprint: str = '',
     self_pid: int = 0,
     self_started_at: str = '',
+    self_node_id: str = '',
     now: Optional[float] = None,
     server_skew_ms: Optional[float] = None,
     paired_node_ids: Optional[set] = None,
@@ -620,6 +632,7 @@ def evaluate_health(
         peers=peers, self_id=self_id, self_fingerprint=self_fingerprint,
         self_pid=self_pid, self_started_at=self_started_at,
         interval_s=interval_s, now=now, server_skew_ms=server_skew_ms,
+        self_node_id=self_node_id,
     )
     views, unpaired, unpaired_ids = _build_peer_views(
         entries=scan.entries, superseded=scan.superseded, now=now, skew=scan.skew,

@@ -27,7 +27,6 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import os
-import platform
 import re
 import threading
 import time
@@ -493,61 +492,152 @@ class RelayController(ControllerStatusMixin, ControllerSessionMixin, ControllerW
             'pairings', storage_key, self._pairing_path_for(self.config.nodeId))
         return relay.PairingStore(self._pairing_path_for(self.config.nodeId), storage=storage)
 
-    def _local_taken_peer_ids(self) -> set[str]:
-        """共享目录里**同机且仍在运行**的实例已经占用的标识。
+    def _active_sibling_beats(self) -> list[tuple[str, 'relay.PeerHeartbeat']]:
+        """共享目录里与本机**同指纹且仍在运行**的其他实例心跳（带所属根）。
 
-        两个条件缺一不可：
+        为什么不能只靠「同指纹 + 本机 pid 存活」判重：
+        * 克隆出来的两台电脑共享 ``MachineGuid`` 与主机名，``fingerprint`` 完全
+          相同，但心跳里的 ``pid`` 只在写者那台机器上有意义 —— 对方进程在本机
+          ``_pid_alive`` 必然为假，于是第二台从机察觉不到第一台，继续使用同一
+          套 ``peerId``/``nodeId`` 互相覆盖同一个心跳文件。
+        * 反过来，只看「同指纹 + 心跳新鲜」又会把**上一轮退出留下的残留心跳**
+          误判成别人占着名字，导致每次重启都漂移成 ``-2``。
 
-        * **同指纹** —— 同一台机器。跨机心跳里带的 pid 在本机没有意义，拿它探活
-          只会乱判，所以先用指纹把范围收窄。
-        * **pid 仍活着** —— 只有这一条能把「同机活着的兄弟」和「我自己上一轮运行
-          留下的残留心跳」分开。缺了它，单实例重启后会把**自己上一轮的身份**当成
-          别人占着名字，于是自己反倒退让成 ``-2``（越重启名字越漂）。
+        因此这里以**共享目录里的存活证据**为准：先读一遍同指纹心跳，隔一个
+        心跳周期再读一遍，序号或文件 mtime 仍在变化的才算活着；旧进程遗留的
+        心跳不会推进，普通重启仍能沿用原实例键与标识。同机 pid 存活作为快路径
+        （省掉等待），但不能单独作为判据。跨机时钟偏差不影响判断：只比较两次
+        观测到的相对变化，不拿本机时钟去减对端的墙钟。
+        """
+        base = self.config.root
+        if not base:
+            return []
+        fingerprint = self._host_fingerprint or relay.host_fingerprint()
+        roots = list(relay.deployment_roots(base).values())
+        current_root = relay.resolve_pool_root(base, self.config.poolId)
+        if os.path.normcase(os.path.abspath(current_root)) not in {
+                os.path.normcase(os.path.abspath(root)) for root in roots}:
+            roots.append(current_root)
+
+        def collect() -> dict[tuple[str, str], 'relay.PeerHeartbeat']:
+            found: dict[tuple[str, str], 'relay.PeerHeartbeat'] = {}
+            for root in roots:
+                try:
+                    beats = relay.read_peers(os.path.join(root, relay.SLOT_PEERS))
+                except OSError:
+                    continue
+                for beat in beats.values():
+                    if beat.peerId and beat.fingerprint == fingerprint:
+                        found[(os.path.normcase(os.path.abspath(root)), beat.peerId)] = beat
+            return found
+
+        first = collect()
+        if not first:
+            return []
+        me = os.getpid()
+        live: dict[tuple[str, str], 'relay.PeerHeartbeat'] = {}
+        waiting: list[tuple[str, str]] = []
+        for ident, beat in first.items():
+            pid = int(beat.pid or 0)
+            if pid and pid != me and _pid_alive(pid):
+                live[ident] = beat
+            else:
+                waiting.append(ident)
+        if waiting:
+            interval = float(self.config.heartbeatIntervalS or relay.DEFAULT_HEARTBEAT_INTERVAL_S)
+            time.sleep(min(3.0, max(0.6, interval * 1.6)))
+            second = collect()
+            for ident in waiting:
+                before = first[ident]
+                after = second.get(ident)
+                if after is None:
+                    continue
+                refreshed = (
+                    after.heartbeatSeq != before.heartbeatSeq
+                    or after.fileMtimeMs > before.fileMtimeMs
+                    or after.startedAt != before.startedAt
+                    or after.heartbeatAt != before.heartbeatAt
+                )
+                if refreshed:
+                    live[ident] = after
+            # 第二轮才出现的同指纹心跳 = 另一个实例刚启动，同样算占用。
+            for ident, after in second.items():
+                if ident not in first:
+                    live[ident] = after
+        return [(ident[0], beat) for ident, beat in live.items()]
+
+    def _local_taken_peer_ids(self, live_beats=None) -> set[str]:
+        """共享目录当前部署里仍在运行的**同指纹实例**已经占用的标识。
+
+        同指纹可能是同一台机器多开，也可能是克隆机（共享 MachineGuid），所以
+        是否存活以共享目录里心跳是否仍在刷新为准（见 ``_active_sibling_beats``）。
 
         名字撞车的代价不是「凑合一下」：两个重名实例会把心跳写进**同一个文件**
         （破坏单写者原则、互相覆盖），读的时候 ``peer_id == self_id`` 还会被当成
-        「自己」跳过 —— 表现就是「本机多开的实例在配对列表里根本不出现」。
+        「自己」跳过 —— 表现就是「多开的实例在配对列表里根本不出现」。
         """
         if not self.config.root:
             return set()
-        fingerprint = self._host_fingerprint or relay.host_fingerprint()
-        me = os.getpid()
-        taken: set[str] = set()
         root = relay.resolve_pool_root(self.config.root, self.config.poolId)
-        beats = relay.read_peers(os.path.join(root, relay.SLOT_PEERS))
-        for beat in beats.values():
-            if not beat.peerId or beat.fingerprint != fingerprint:
-                continue
-            pid = int(beat.pid or 0)
-            if pid and pid != me and _pid_alive(pid):
-                taken.add(beat.peerId)
-        return taken
+        target = os.path.normcase(os.path.abspath(root))
+        beats = self._active_sibling_beats() if live_beats is None else live_beats
+        return {
+            beat.peerId for beat_root, beat in beats
+            if beat_root == target and beat.peerId
+        }
 
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def check_config(self, payload: dict) -> tuple[bool, str]:
-        """预检同机同部署从机；不写配置、不停止当前节点。"""
+        """预检配置；不写配置、不停止当前节点。
+
+        同机同部署允许多个从机实例同时运行（每个实例共享自己的设备）：复制
+        配置导致的实例键/标识撞车在 ``start()`` 里自动消解，不在这里拒绝，
+        否则同一台机器接两台设备时第二个从机根本保存不了。
+        """
         candidate = RelayConfig.from_dict({**self.config.to_dict(), **(payload or {})})
-        ok, reason = candidate.validate()
-        if not ok:
-            return False, reason
-        if not candidate.enabled or candidate.role != relay.ROLE_SLAVE:
+        return candidate.validate()
+
+    def _local_taken_node_ids(self, live_beats=None) -> set[str]:
+        """共享目录各部署中，同指纹且仍存活的其他实例正在使用的实例键。
+
+        配对和路由都以实例键区分实例：复制配置得到的克隆实例键会互相覆盖，
+        必须检测出来重新生成。扫描全部部署而不是只看当前部署，是因为用户
+        可能正要把克隆实例从另一部署挪回同一部署；存活判定与克隆机场景见
+        ``_active_sibling_beats``。
+        """
+        if not self.config.root:
+            return set()
+        beats = self._active_sibling_beats() if live_beats is None else live_beats
+        return {beat.nodeId for _root, beat in beats if beat.nodeId}
+
+    def _ensure_node_identity(self, live_beats=None) -> tuple[bool, str]:
+        """实例键缺失时生成；复制配置导致与同机存活实例撞键时重新生成。
+
+        生成/更换后立即写回本实例自己的配置，此后重启保持不变。只在另一个
+        同机进程仍活着并占用同一实例键时更换，因此普通重启不会漂移身份。
+        """
+        taken_nodes = self._local_taken_node_ids(live_beats)
+        duplicate_node = bool(self.config.nodeId and self.config.nodeId in taken_nodes)
+        if self.config.nodeId and not duplicate_node:
             return True, 'ok'
-        root = relay.resolve_pool_root(candidate.root, candidate.poolId)
-        beats = relay.read_peers(os.path.join(root, relay.SLOT_PEERS))
-        fingerprint = self._host_fingerprint or relay.host_fingerprint()
-        host = self._host_label or platform.node()
-        for beat in beats.values():
-            if beat.role != relay.ROLE_SLAVE or beat.host.casefold() != host.casefold():
-                continue
-            # 同一实例重启及原配置保存不算重复；其他实例不得借相同 nodeId 绕过。
-            if beat.pid == os.getpid() and beat.nodeId == self.config.nodeId:
-                continue
-            same_machine = beat.fingerprint == fingerprint
-            if same_machine and beat.pid and _pid_alive(beat.pid):
-                return False, (f'共享目录中已有「{host} / {candidate.poolId or "默认部署"}」从机实例正在运行，'
-                               '无法保存并生效。请关闭已有实例，或选择不同的部署标识。')
+        fresh = relay.new_node_id(self._host_label)
+        while fresh in taken_nodes:
+            fresh = relay.new_node_id(self._host_label)
+        candidate = RelayConfig.from_dict(self.config.to_dict())
+        candidate.nodeId = fresh
+        if not save_config(self.config_path, candidate):
+            return False, '实例身份无法保存，未启动中转'
+        previous = self.config.nodeId
+        self.config.nodeId = candidate.nodeId
+        self._push_event({
+            'kind': 'info',
+            'text': (f'检测到同机其他实例正在使用实例键 {previous}，已为本实例生成新实例键 '
+                     f'{self.config.nodeId} 并写入 {self.config_path}')
+                    if duplicate_node else
+                    f'已生成实例键 {self.config.nodeId} 并写入 {self.config_path}',
+        })
         return True, 'ok'
 
     @_serialize_lifecycle
@@ -563,25 +653,16 @@ class RelayController(ControllerStatusMixin, ControllerSessionMixin, ControllerW
             ok, reason = self.check_config(self.config.to_dict())
             if not ok:
                 return False, reason
-            # 实例键：首次启动时生成并**写回配置**，此后永不变。不落盘的话每次重启
-            # 都换一个身份，配对名单与池内槽位会跟着漂（对端看到的是陌生实例），
-            # 这比不隔离更难排查。
-            if not self.config.nodeId:
-                candidate = RelayConfig.from_dict(self.config.to_dict())
-                candidate.nodeId = relay.new_node_id(self._host_label)
-                if not save_config(self.config_path, candidate):
-                    return False, '实例身份无法保存，未启动中转'
-                self.config.nodeId = candidate.nodeId
-                self._push_event({
-                    'kind': 'info',
-                    'text': f'已生成实例键 {self.config.nodeId} 并写入 {self.config_path}',
-                })
+            live_beats = self._active_sibling_beats()
+            identity_ok, identity_reason = self._ensure_node_identity(live_beats)
+            if not identity_ok:
+                return False, identity_reason
             # 本机标识**自动生成**（配置里的值只是首选）：同机多开时自动退让成
             # -2/-3…，否则两个实例会写同一个心跳文件，且互相把对方当成「自己」
             # 跳过 —— 配对列表里就永远看不到对方。
             # 退让到临时配置的那个实例先把首选名让出去：两个实例几乎同时启动，
             # 这一刻共享目录里可能还没有对方的心跳，光靠扫描会双双拿到同一个名字。
-            taken = self._local_taken_peer_ids()
+            taken = self._local_taken_peer_ids(live_beats)
             retained = self._effective_peer_id if self._effective_preference == self.config.peerId else ''
             if self.config_notice and not retained:
                 taken.add(self.config.peerId)

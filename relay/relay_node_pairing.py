@@ -80,6 +80,7 @@ class NodePairingMixin:
             # 准入门槛：未配对的实例不进对端列表、不进角色仲裁，只进 unpairedPeers。
             pairing_enabled=bool(self.pairing_required),
             paired_node_ids=(self.paired_node_ids() if self.pairing_required else None),
+            self_node_id=self.node_id,
         )
         if self.passive_slave and health.state in (relay.STATE_WAITING_PEER, relay.STATE_PENDING_CONFIRM):
             health.hint = '本机已就绪，等待主控选择并确认连接；从机无需选择对端'
@@ -98,7 +99,20 @@ class NodePairingMixin:
         beat = self._peers.get(peer_id)
         machine = beat.host if beat and beat.host else '未知机器'
         deployment = self._peer_deployments.get(peer_id, self.pool_id) or '默认部署'
-        return f'{machine} / {deployment}'
+        label = f'{machine} / {deployment}'
+        # 同机同部署可以同时运行多个从机实例；显示名相同时补实例短码，避免
+        # 界面上两个对端完全同名而无法区分。
+        if beat is not None:
+            host_key = machine.casefold()
+            duplicates = [
+                other for other in self._peers.values()
+                if (other.host or '未知机器').casefold() == host_key
+                and (self._peer_deployments.get(other.peerId, self.pool_id) or '默认部署') == deployment
+            ]
+            if len(duplicates) > 1:
+                short = (beat.nodeId or peer_id)[-4:]
+                label += f' · 实例 {short}'
+        return label
 
     def _connection_endpoint(self, peer_id: str) -> tuple:
         beat = self._peers.get(peer_id)
@@ -464,13 +478,9 @@ class NodePairingMixin:
                    for node_id in sorted(known)]
         if self.role != relay.ROLE_MASTER:
             return records
-        unique = {}
-        for item in sorted(records, key=lambda item: (
-                item.get('connectionState') != 'connected', not item.get('online'),
-                not item.get('paired'), item['nodeId'])):
-            identity = (str(item.get('host') or item['nodeId']).casefold(), item.get('deploymentId') or '')
-            unique.setdefault(identity, item)
-        return list(unique.values())
+        return sorted(records, key=lambda item: (
+            item.get('connectionState') != 'connected', not item.get('online'),
+            not item.get('paired'), item['nodeId']))
 
     def health(self) -> relay.RelayHealth:
         return self._health

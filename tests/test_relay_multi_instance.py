@@ -177,21 +177,13 @@ def run() -> bool:
             fingerprint='same-fingerprint', nodeId='node-existing', pid=os.getpid() + 100000,
             heartbeatAt=relay.now_iso(), startedAt=relay.now_iso())
         relay.write_heartbeat(peers_dir, existing)
-        original = Path(config_path).read_bytes()
-        with patch.object(relay_app, '_pid_alive', return_value=True), \
-             patch.object(controller, 'stop', side_effect=AssertionError('不能停止原节点')):
-            ok, reason = controller.apply_config({'allowShell': True})
-            assert not ok and '无法保存并生效' in reason and Path(config_path).read_bytes() == original
-            assert not controller.start()[0]
+        with patch.object(relay_app, '_pid_alive', return_value=True):
+            assert controller.check_config({})[0]
             assert controller.check_config({'poolId': 'another-deployment'})[0]
             assert controller.check_config({'role': 'master'})[0]
         with patch.object(relay_app, '_pid_alive', return_value=False):
             assert controller.check_config({})[0]
-        existing.pid = os.getpid()
-        existing.nodeId = config.nodeId
-        relay.write_heartbeat(peers_dir, existing)
-        assert controller.check_config({})[0]
-        print('  [PASS] 同机同部署从机拒绝保存及启动，配置不变；不同部署、离线重启和自身保存允许')
+        print('  [PASS] 同机同部署允许多个从机实例保存/启动（各自共享自己的设备）')
     checks: list[tuple] = []
     checks.append(('反向：与自身同名的实例如同「自己」，互相看不见（所以必须自动退让）',
                    _same_name_is_invisible(), '同名条目进了对端列表'))

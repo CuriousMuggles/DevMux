@@ -39,6 +39,21 @@ export function relayPeerLabel(peer) {
   return peer.displayLabel || `${peer.host || '未知机器'} / ${peer.deploymentId || '默认部署'}`;
 }
 
+// 不同从机实例用固定调色板区分：标签页、终端窗口头和远端徽标共用同一颜色，
+// 同一实例跨重启、跨主控视图保持一致；键取 nodeId（没有时退回 peerId）。
+const INSTANCE_COLORS = [
+  '#89b4fa', '#a6e3a1', '#fab387', '#cba6f7',
+  '#94e2d5', '#f5c2e7', '#f9e2af', '#f38ba8',
+];
+
+export function relayPeerColor(peer) {
+  const key = String((peer && (peer.nodeId || peer.peerId)) || '');
+  if (!key) return '';
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  return INSTANCE_COLORS[hash % INSTANCE_COLORS.length];
+}
+
 export function showRelayConfirmDialog(request) {
   if (state.relay.status && state.relay.status.role === 'slave') return;
   const overlay = document.getElementById('relay-confirm-overlay');
@@ -186,8 +201,15 @@ export function renderRelayPool(status) {
         : item.state === 'revoked' ? '已解除' : '待本机确认';
       const roleText = item.roleLabel ? `${item.roleLabel} ` : '';
       const light = !item.online ? '🔴' : item.connectionState === 'connected' && !status.conflict ? '🟢' : '🟡';
-      const label = `${light} ${item.host || item.peerId || item.nodeId} ｜ `
-        + `${item.deploymentId || '默认部署'} ｜ ${roleText}${stateLabel}`;
+      const hostText = item.host || item.peerId || item.nodeId;
+      const deployText = item.deploymentId || '默认部署';
+      const samePlace = pairing.filter(other =>
+        (other.host || other.peerId || other.nodeId) === hostText
+        && (other.deploymentId || '默认部署') === deployText);
+      const instanceText = samePlace.length > 1
+        ? ` · 实例 ${String(item.nodeId || item.peerId || '').slice(-4)}` : '';
+      const label = `${light} ${hostText}${instanceText} ｜ `
+        + `${deployText} ｜ ${roleText}${stateLabel}`;
       const option = new Option(label, item.nodeId);
       option.title = `实例 ${item.nodeId}`;
       pairSelect.add(option);

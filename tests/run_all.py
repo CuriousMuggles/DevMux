@@ -102,6 +102,7 @@ TESTS = [
     ('Relay Deployment Switch', 'tests.test_relay_deployment_switch'),
     ('Relay Connection Confirmation', 'tests.test_relay_connection_confirmation'),
     ('Relay Multi Instance', 'tests.test_relay_multi_instance'),
+    ('Relay Same Host Slaves', 'tests.test_relay_same_host_slaves'),
     ('Relay Unified Config', 'tests.test_unified_config'),
     ('Relay App',       'tests.test_relay_app'),
     ('Relay Session Lifecycle', 'tests.test_relay_lifecycle'),

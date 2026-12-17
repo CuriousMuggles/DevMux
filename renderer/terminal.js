@@ -13,6 +13,7 @@ import {
   isRemoteDevice,
   openRelayConfigDialog,
   relayPeerLabel,
+  relayPeerColor,
 } from './relay.js';
 import {
   broadcastPlan,
@@ -541,6 +542,7 @@ export function syncDeviceTab(tab, key) {
     const title = state.terminals[key]?.serialPort ? `Serial · ${state.terminals[key].serialPort}` : 'PowerShell';
     tab.querySelector('.device-tab-label').textContent = `${title} · ${computer.label}`;
     tab.querySelector('.dot').classList.toggle('remote', !computer.local);
+    tab.style.removeProperty('--instance-color');
     tab.title = `${title} · ${computer.local ? '本机' : '远程从机'}`;
     return;
   }
@@ -556,6 +558,9 @@ export function syncDeviceTab(tab, key) {
   }
   tab.classList.toggle('remote', isRemoteDevice(dev));
   tab.classList.toggle('offline', !usable);
+  const color = isRemoteDevice(dev) ? relayPeerColor(dev.relay) : '';
+  if (color) tab.style.setProperty('--instance-color', color);
+  else tab.style.removeProperty('--instance-color');
   tab.title = isRemoteDevice(dev)
     ? `远端设备：由 ${relayPeerLabel(dev.relay)} 提供（${dev.relay.online === false ? '对端离线' : '在线'}）`
     : '本机设备';
@@ -675,6 +680,8 @@ export function createTerminalPanel(key, device) {
     : '';
   const header = document.createElement('div');
   header.className = 'terminal-panel-header' + (isRemoteDevice(device) ? ' remote' : '');
+  const instanceColor = isRemoteDevice(device) ? relayPeerColor(device.relay) : '';
+  if (instanceColor) header.style.setProperty('--instance-color', instanceColor);
   header.innerHTML = `
     <span class="header-title">${deviceLabel(device)}</span>${remoteBadge}
     <button class="header-btn minimize" title="最小化">−</button>
@@ -2444,6 +2451,12 @@ export function updateTerminalPanels() {
       const panel = state.terminals[key].panel;
       const title = panel.querySelector('.header-title');
       if (title) title.textContent = deviceLabel(dev);
+      const panelHeader = panel.querySelector('.terminal-panel-header');
+      const color = isRemoteDevice(dev) ? relayPeerColor(dev.relay) : '';
+      if (panelHeader) {
+        if (color) panelHeader.style.setProperty('--instance-color', color);
+        else panelHeader.style.removeProperty('--instance-color');
+      }
       const badge = panel.querySelector('.remote-badge');
       if (badge && dev.relay) {
         const phase = remoteTerminalState(key, dev);

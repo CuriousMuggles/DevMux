@@ -2195,12 +2195,14 @@ body {
   font-size:var(--fs-xs);
 }
 
-/* 远端设备：标签与面板都要一眼看出「不是本机的设备」 */
+/* 远端设备：标签与面板都要一眼看出「不是本机的设备」；--instance-color 按从机实例着色 */
 .device-tab.remote {
   border-style: dashed;
-  border-color: var(--accent);
+  border-color: var(--instance-color, var(--accent));
+  color: var(--instance-color, var(--accent));
 }
-.device-tab.remote .dot.remote { background: var(--accent); }
+.device-tab.remote.active { border-color: var(--instance-color, var(--accent)); color: var(--instance-color, var(--accent)); }
+.device-tab.remote .dot.remote { background: var(--instance-color, var(--accent)); }
 .device-tab.offline { opacity: 0.55; }
 .device-tab.offline .dot { background: var(--error); }
 .device-tab .device-tab-label { overflow: hidden; text-overflow: ellipsis; max-width: 26ch; }
@@ -2209,11 +2211,16 @@ body {
   margin-left: 8px;
   padding: 1px 6px;
   border-radius:var(--radius-lg);
-  border: 1px solid var(--accent);
-  color: var(--accent);
+  border: 1px solid var(--instance-color, var(--accent));
+  color: var(--instance-color, var(--accent));
   font-size:var(--fs-micro);
 }
-.terminal-panel-header.remote { border-bottom-color: var(--accent); }
+.terminal-panel-header.remote {
+  border-bottom-color: var(--instance-color, var(--accent));
+  background: color-mix(in srgb, var(--instance-color, var(--accent)) 12%, transparent);
+}
+.terminal-panel-header.remote .header-title { color: var(--instance-color, var(--text)); }
+.terminal-panel-header.remote .header-title::before { background: var(--instance-color, var(--accent)); }
 
 /* 跨机下不可用的操作：禁用并说明原因，不留给用户去猜 */
 .remote-disabled {

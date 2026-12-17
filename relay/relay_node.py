@@ -288,7 +288,10 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         """只发现当前有效根内的对端，其他池的心跳不参与状态或路由。"""
         peers = relay.read_peers(self.queue.peers_dir)
         skew = relay.observer_clock_skew_ms(peers, self.peer_id)
-        # 同一根内，同机重复从机只取一个实例路由。
+        # 同一根内只按**实例键**去重：同一台机器上的多个从机实例本来就是不同
+        # 对端（各自共享自己的设备），必须同时保留；只有复制配置导致两个心跳
+        # 自称同一实例键时，才收敛成一条路由。老版本心跳没有实例键，退回按
+        # 主机名去重，避免升级期间把同机旧标识当成额外从机。
         if self.role == relay.ROLE_MASTER:
             selected = {}
             for peer_id, beat in sorted(peers.items(), key=lambda item: (
@@ -296,7 +299,7 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
                     not self.pairing.is_paired(item[1].nodeId), item[1].startedAt, item[0])):
                 if beat.role != relay.ROLE_SLAVE:
                     continue
-                identity = beat.host.casefold() if beat.host else peer_id
+                identity = beat.nodeId or f'legacy:{beat.host.casefold() if beat.host else peer_id}'
                 if identity in selected:
                     peers.pop(peer_id, None)
                 else:

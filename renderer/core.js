@@ -22,7 +22,10 @@ export const state = {
   diagnostics: { running: false, requestId: null, report: null },
   find: { targetKey: null, matches: [], currentIndex: -1 },
   // 跨机中转：状态快照、待确认对端、配置表单是否已加载
-  relay: { status: null, config: null, carriers: [], configPath: '', pendingPeer: null, loaded: false, ignoredPeers: {} },
+  relay: {
+    status: null, config: null, carriers: [], configPath: '', pendingPeer: null,
+    pendingPeers: [], checkedNodes: new Set(), loaded: false, ignoredPeers: {},
+  },
 };
 
 // 每个终端保留一个 UTF-8 解码器，避免多字节字符恰好跨 WebSocket 消息时

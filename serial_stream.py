@@ -137,6 +137,8 @@ class SlaveSerialStream:
                 self.meta.update(state='closed',closed=True,writable=False,error=error or self.meta.get('error',''))
                 self.channel.write_meta(self.meta,in_place=True)
             except OSError:pass
+            try:self.channel.close_writers()
+            except Exception:pass
 
     def stop(self):
         self.stop_flag.set()
@@ -149,7 +151,7 @@ class MasterSerialStream:
     def __init__(self,node,peer,opened,caller,push=False,sink=None):
         self.node,self.peer,self.caller=node,peer,caller
         self.identifier=opened['sessionId'];self.binding=self.current_binding()
-        self.channel=relay.RelayQueue.for_peer(node.channel_root(peer),peer).stream('serial-'+self.identifier)
+        self.channel=node._stream_queue(peer).stream('serial-'+self.identifier)
         self.tail=self.channel.output_tail();self.buffer=ByteBuffer(opened.get('firstCursor',0))
         self.meta=dict(opened);self.sequence=0;self.pending=b'';self.write_lock=threading.Lock();self.read_lock=threading.Lock()
         self.next_meta=0;self.next_keepalive=0;self.missing_since=None
@@ -183,6 +185,8 @@ class MasterSerialStream:
         thread=self.thread
         if thread is not None and wait and threading.current_thread() is not thread:
             thread.join(timeout=3)
+        try:self.channel.close_writers()
+        except Exception:pass
 
     def current_binding(self):
         beat=self.node._peers.get(self.peer);record=self.node.pairing.get(beat.nodeId) if beat else None

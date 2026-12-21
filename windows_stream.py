@@ -71,6 +71,10 @@ class SlaveStream:
                 self.channel.write_meta({'state': 'closed', 'sessionId': self.identifier, 'error': error})
             except OSError:
                 pass
+            try:
+                self.channel.close_writers()
+            except Exception:
+                pass
 
     def stop(self):
         self.stop_flag.set()
@@ -81,7 +85,7 @@ class MasterStream:
     def __init__(self, node, peer, identifier, stream_id):
         self.node, self.peer, self.identifier = node, peer, identifier
         self.binding = self.current_binding()
-        self.channel = relay.RelayQueue.for_peer(node.channel_root(peer), peer).stream(stream_id)
+        self.channel = node._stream_queue(peer).stream(stream_id)
         self.tail = self.channel.output_tail()
         self.buffer = OutputBuffer()
         self.read_lock, self.write_lock = threading.Lock(), threading.Lock()

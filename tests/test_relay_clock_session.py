@@ -53,8 +53,8 @@ def run():
     check('不对称路径误差落在「差值一半」以内（实测 ~-50ms）',
           abs(asym - offset_true * 1000 + 49.85) < 5)
 
-    # --- 2. 方向性单调化 ---
-    clock = sc.SessionClock()
+    # --- 2. 方向性单调化（legacy 规则保留在 legacy 用例）---
+    clock = sc.SessionClock(legacy=True)
     clock.observe_handshake('p', -1000.0, rtt_ms=500.0, now_mono=10.0)
     check('首个样本直接采纳', clock.offset_ms('p', now_mono=10.0) == -1000.0)
 
@@ -85,8 +85,8 @@ def run():
     check('两个来源不一致时值都可见（供界面告警）',
           abs(clock.info('p', now_mono=14.5)['clockMtimeSkewMs'] + 20000.0) < 1)
 
-    # --- 3. 坏样本过滤 ---
-    clock2 = sc.SessionClock()
+    # --- 3. 坏样本过滤（v2 滑窗规则 + legacy 保留）---
+    clock2 = sc.SessionClock(legacy=True)
     clock2.observe_handshake('q', 100.0, rtt_ms=200.0, now_mono=1.0)
     clock2.observe_handshake('q', 900.0, rtt_ms=5000.0, now_mono=2.0)   # 25 倍 RTT，不可信
     check('明显偏慢的往返样本被丢弃',
@@ -95,13 +95,37 @@ def run():
     check('正常抖动样本仍被采纳',
           abs(clock2.offset_ms('q', now_mono=3.0) - 160.0) < 1)
 
-    # --- 4. 老化后退回各机自比 ---
-    clock3 = sc.SessionClock()
+    v2 = sc.SessionClock()
+    v2.observe_handshake('q', 100.0, rtt_ms=200.0, sample_mono=1.0)
+    v2.observe_handshake('q', 900.0, rtt_ms=5000.0, sample_mono=2.0)
+    check('v2 拒样阈值 max(3×min,200ms)：明显偏慢被拒',
+          abs(v2.estimate('q', now_mono=2.0).offset_ms - 100.0) < 1)
+    v2.observe_handshake('q', 160.0, rtt_ms=250.0, sample_mono=3.0)
+    check('v2 取窗口 RTT 最小样本（新样本更慢不替换当前最优）',
+          abs(v2.estimate('q', now_mono=3.0).offset_ms - 100.0) < 1)
+    v2.observe_handshake('q', 170.0, rtt_ms=100.0, sample_mono=4.0)
+    check('v2 新样本 RTT 最小即成为当前估计',
+          abs(v2.estimate('q', now_mono=4.0).offset_ms - 170.0) < 1)
+
+    # --- 4. 老化：legacy 返回 0；v2 降级且不再声称 synced ---
+    clock3 = sc.SessionClock(legacy=True)
     clock3.observe_handshake('r', -214000.0, rtt_ms=300.0, now_mono=100.0)
-    check('老之前可用', clock3.offset_ms('r', now_mono=100.0 + 299) == -214000.0)
-    check('超过同步有效期后返回 0（宁可退化，不拿陈旧值判时效）',
+    check('legacy 老之前可用', clock3.offset_ms('r', now_mono=100.0 + 299) == -214000.0)
+    check('legacy 超过同步有效期后返回 0（宁可退化，不拿陈旧值判时效）',
           clock3.offset_ms('r', now_mono=100.0 + 301) == 0.0)
-    check('老化后 synced=false', clock3.synced('r', now_mono=100.0 + 301) is False)
+    check('legacy 老化后 synced=false', clock3.synced('r', now_mono=100.0 + 301) is False)
+
+    clock3_auto = sc.SessionClock()
+    clock3_auto.observe_handshake('r', -214000.0, rtt_ms=300.0, sample_mono=100.0)
+    fresh = clock3_auto.estimate('r', now_mono=100.0 + 299)
+    check('v2 老之前可用', fresh.synced and abs(fresh.offset_ms + 214000.0) < 1)
+    aged = clock3_auto.estimate('r', now_mono=100.0 + 301)
+    check('v2 老化后 degraded=True/synced=False/offset_ms=None',
+          aged.degraded is True and aged.synced is False and aged.offset_ms is None)
+    clock3_auto.observe_handshake('r', -214100.0, rtt_ms=180.0, sample_mono=100.0 + 302.0)
+    recovered = clock3_auto.estimate('r', now_mono=100.0 + 302.0)
+    check('v2 新样本采纳后恢复 synced 且 degraded=False',
+          recovered.synced and recovered.degraded is False)
 
     # --- 5. 探针豁免 + 端到端 ---
     check('豁免名单包含建链与撤链',

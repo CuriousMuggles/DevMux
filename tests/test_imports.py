@@ -37,7 +37,7 @@ RELAY_SUBMODULES = {
     'relay_heartbeat', 'relay_maintenance', 'relay_trust', 'relay_health',
     'relay_policy', 'relay_pairing',
 }
-RELAY_ALLOWED_TOP_IMPORTS = {'relay_file_io', 'relay_cache'} | RELAY_SUBMODULES
+RELAY_ALLOWED_TOP_IMPORTS = {'relay_file_io', 'relay_cache', 'relay_clock'} | RELAY_SUBMODULES
 
 # RelayNode 由这四个 mixin 拼成（B6）。它们共享同一个 self，因此不能反向
 # import relay_node —— 门面在导入它们，反过来就是导入期环。

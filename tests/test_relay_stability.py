@@ -70,7 +70,9 @@ def run():
                     node.verify_connection('slave')
                     check('瞬时超时保持已验证设备与连接', node.connection_ready('slave')
                           and node.remote_devices() == before)
-            rejected = relay.Result(reqId='', status=relay.STATUS_REJECTED, error='已解除配对')
+            rejected = relay.Result(reqId='', status=relay.STATUS_REJECTED, error='已解除配对',
+                                    extra={'reasonCode': relay.REASON_PAIRING_REVOKED,
+                                           'retryable': False})
             with patch.object(node, 'submit', return_value=rejected):
                 node.verify_connection('slave')
             check('从机明确拒绝仍立即停止连接', not node.connection_ready('slave'))
@@ -110,7 +112,8 @@ def run():
     controller._reconcile_sessions()
     release.set()
     thread.join()
-    check('确认与后台轮询并发时只执行一次会话对齐', len(calls) == 1)
+    # 阶段 3：并发触发不再丢弃，置 dirty 后在持锁循环内合并补跑一次（两次触发 → 两次对齐）。
+    check('确认与后台轮询并发时触发合并补跑、不并发重入', len(calls) == 2)
 
     # 网络等待跨过重载时，旧轮询必须使用自己的停止令牌。
     old_stop = threading.Event()

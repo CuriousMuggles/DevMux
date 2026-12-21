@@ -32,6 +32,7 @@ from .relay_constants import (
     FAST_JOURNAL_MAX_BYTES,
     LAYOUT_VERSION,
     RELAY_SCHEMA,
+    SERVER_CLOCK_KEEP_ARCHIVES,
     SLOT_ARCHIVE,
     SLOT_PEERS,
     SLOT_REQUESTS,
@@ -56,13 +57,32 @@ class Request:
     payload: dict
     createdAt: str
     expiresAt: str
+    # 时钟同步 v2：键存在即 v2 发送方；缺键 = legacy。clockOffsetMs 语义为
+    # 「发送方墙钟 − 接收方墙钟」(ms)，clockEpoch 作用域为端点代次。
+    clockSynced: Optional[bool] = None
+    clockOffsetMs: Optional[float] = None
+    clockEpoch: Optional[int] = None
+    _clock_key_present: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self) -> dict:
-        return {'schema': RELAY_SCHEMA, **asdict(self)}
+        data = {'schema': RELAY_SCHEMA, **asdict(self)}
+        data.pop('_clock_key_present', None)
+        if not self._clock_key_present and self.clockSynced is None:
+            data.pop('clockSynced', None)
+            data.pop('clockOffsetMs', None)
+            data.pop('clockEpoch', None)
+        else:
+            data['clockSynced'] = self.clockSynced
+            if self.clockOffsetMs is None:
+                data.pop('clockOffsetMs', None)
+            if self.clockEpoch is None:
+                data.pop('clockEpoch', None)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> 'Request':
-        return cls(
+        clock_key = 'clockSynced' in data
+        request = cls(
             reqId=str(data.get('reqId', '')),
             kind=str(data.get('kind', '')),
             peer=str(data.get('peer', '')),
@@ -70,25 +90,37 @@ class Request:
             payload=dict(data.get('payload') or {}),
             createdAt=str(data.get('createdAt', '')),
             expiresAt=str(data.get('expiresAt', '')),
+            clockSynced=data.get('clockSynced') if clock_key else None,
+            clockOffsetMs=data.get('clockOffsetMs'),
+            clockEpoch=data.get('clockEpoch'),
         )
+        request._clock_key_present = clock_key
+        return request
 
-    def is_expired(self, now: Optional[float] = None, offset_ms: float = 0.0) -> bool:
+    @property
+    def has_clock_fields(self) -> bool:
+        """请求线是否带 ``clockSynced`` 键（存在即 v2 发送方）。"""
+        return bool(self._clock_key_present or self.clockSynced is not None)
+
+    def is_expired(self, now: Optional[float] = None, offset_ms: float = 0.0, *,
+                   now_mono: Optional[float] = None, estimate=None) -> bool:
         """是否已过期。
 
-        ``expiresAt`` 缺失或无法解析时**按过期处理**（fail-closed）：宁可让用户
-        重新下发，也不要执行一条 TTL 不明的命令。
+        ``expiresAt`` 缺失或无法解析时**按过期处理**（fail-closed）。
 
-        ``offset_ms`` 是**发送方时钟 − 本机时钟**（毫秒）：``createdAt`` /
-        ``expiresAt`` 由发送方的墙上时钟写入，直接与本机 ``time.time()`` 相比
-        等于假设两端对过时。两台机器差几十秒很常见（新装机、VM 快照恢复、双系统
-        来回切、时区没设对），而 TTL 只有 ``DEFAULT_REQUEST_TTL_S`` 秒 —— 从机
-        钟快过 TTL 时每条请求一落地就"过期"，整条中转链路一条命令都执行不了，
-        界面却因为心跳做了偏差补偿而显示"已连接"。折算后的比较仍保留原有语义：
-        真正堆积很久的请求照样过期。
+        legacy 路径用 ``now``（本机墙钟秒）+ ``offset_ms``（发送方 − 本机）。
+        v2 路径必须传 ``estimate``（``ClockEstimate``）且 ``estimate.synced``；
+        未知/降级钟差按过期处理（fail-closed），由调用方先走 ``clockUnsynced``
+        fail-safe，不得依赖本方法的 0 默认值。
         """
         deadline = relay_store._epoch_ms(self.expiresAt)
         if deadline <= 0:
             return True
+        if estimate is not None:
+            if not getattr(estimate, 'synced', False) or estimate.offset_ms is None:
+                return True
+            current = now if now is not None else time.time()
+            return current * 1000.0 + float(estimate.offset_ms) > deadline
         current = now if now is not None else time.time()
         return current * 1000.0 + float(offset_ms or 0.0) > deadline
 
@@ -140,8 +172,10 @@ def new_request(
     device: Optional[dict] = None,
     payload: Optional[dict] = None,
     ttl_s: float = DEFAULT_REQUEST_TTL_S,
+    *,
+    wall_clock=time.time,
 ) -> Request:
-    created = datetime.now(timezone.utc).astimezone()
+    created = datetime.fromtimestamp(float(wall_clock()), tz=timezone.utc).astimezone()
     ttl = max(1.0, float(ttl_s))
     return Request(
         reqId=uuid.uuid4().hex[:16],
@@ -154,11 +188,11 @@ def new_request(
     )
 
 
-def make_req_filename(request: Request, seq: int) -> str:
+def make_req_filename(request: Request, seq: int, *, wall_clock=time.time) -> str:
     """``r-<ts_ms:13>-<seq:06>-<reqId>.json``：定宽保证字典序等于时间序。"""
     stamp = int(relay_store._epoch_ms(request.createdAt))
     if stamp <= 0:
-        stamp = int(time.time() * 1000)
+        stamp = int(float(wall_clock()) * 1000)
     return f'r-{stamp:013d}-{seq % 1000000:06d}-{request.reqId}.json'
 
 
@@ -248,9 +282,13 @@ class RelayQueue:
     :meth:`for_peer` 取分区后的队列，否则多从机会读到同一批请求。
     """
 
-    def __init__(self, root: str, peer_id: Optional[str] = None):
+    def __init__(self, root: str, peer_id: Optional[str] = None, *,
+                 file_ops=None, wall_clock=time.time, monotonic_clock=time.monotonic):
         self.root = os.path.abspath(root)
         self.peer_id = str(peer_id) if peer_id else None
+        self._ops = file_ops or relay_file_io.default_file_ops
+        self._wall = wall_clock
+        self._mono = monotonic_clock
         self.requests_dir = partition_dir(self.root, SLOT_REQUESTS, self.peer_id)
         self.results_dir = partition_dir(self.root, SLOT_RESULTS, self.peer_id)
         self.streams_dir = partition_dir(self.root, SLOT_STREAMS, self.peer_id)
@@ -263,13 +301,15 @@ class RelayQueue:
         self._fast_seen = set()
         self._fast_results = {}
         self._completed_requests = set()
+        self._channels = {}
+        self._channels_lock = threading.Lock()
 
     def _append_fast(self, path, data):
         # 同一路由只有一个进程写入；锁只串行化本进程工作线程，不使用跨机锁。
         try:
             line = json.dumps(data, ensure_ascii=False).encode('utf-8') + b'\n'
             with _FAST_WRITE_LOCK:
-                with open(path, 'ab') as stream:
+                with self._ops.open_append(path) as stream:
                     # 通知日志只消费尾部：超限直接回卷（文件身份不变，同 pulse
                     # 套路），避免 .from-*.jsonl / .replies.jsonl 无限增长。
                     if stream.tell() >= FAST_JOURNAL_MAX_BYTES:
@@ -285,12 +325,12 @@ class RelayQueue:
         """读取稳定文件名的追加通知，避免新文件负缓存；不依赖目录刷新。"""
         try:
             offset = self._fast_offsets.get(path)
-            size = relay_file_io.stat(path).st_size
+            size = self._ops.stat(path).st_size
             if offset is None or offset > size:
                 # 首次读取，或写入端已回卷（旧 offset 越过新文件末尾）：从尾部
                 # 一段开始，既避免目录/大小陈旧属性，也让回卷后的日志立即可读。
                 offset = max(0, size - 65536)
-            data = relay_file_io.read_bytes(path, offset=offset)
+            data = self._ops.read_bytes(path, offset=offset)
             complete = data.rfind(b'\n') + 1
             if not complete:
                 return []
@@ -309,23 +349,50 @@ class RelayQueue:
             return []
 
     @classmethod
-    def for_peer(cls, root: str, peer_id: str) -> 'RelayQueue':
+    def for_peer(cls, root: str, peer_id: str, *, file_ops=None, wall_clock=time.time,
+                 monotonic_clock=time.monotonic) -> 'RelayQueue':
         """取某个对端的分区队列。主控传从机 id，从机传自己的 id。"""
-        return cls(root, peer_id=peer_id)
+        return cls(root, peer_id=peer_id, file_ops=file_ops, wall_clock=wall_clock,
+                   monotonic_clock=monotonic_clock)
 
     def scoped(self, peer_id: str) -> 'RelayQueue':
-        return RelayQueue(self.root, peer_id=peer_id)
+        return RelayQueue(self.root, peer_id=peer_id, file_ops=self._ops,
+                          wall_clock=self._wall, monotonic_clock=self._mono)
 
     def stream(self, stream_id: str) -> 'StreamChannel':
-        return StreamChannel(self.streams_dir, stream_id)
+        with self._channels_lock:
+            channel = self._channels.get(stream_id)
+            if channel is None:
+                channel = self._channels[stream_id] = StreamChannel(
+                    self.streams_dir, stream_id, file_ops=self._ops)
+            return channel
+
+    def release_stream(self, stream_id: str) -> None:
+        """释放某条流的追加句柄（下次写入自动重建）。"""
+        with self._channels_lock:
+            channel = self._channels.pop(stream_id, None)
+        if channel is not None:
+            channel.close_writers()
+
+    def close_all_streams(self) -> None:
+        with self._channels_lock:
+            channels = list(self._channels.values())
+            self._channels.clear()
+        for channel in channels:
+            try:
+                channel.close_writers()
+            except Exception:
+                pass
 
     def peer_ids(self) -> list[str]:
         """枚举共享目录里出现过的对端分区（含自己），用于发现与清理。"""
+        base = os.path.join(self.root, SLOT_REQUESTS)
         try:
-            names = os.listdir(os.path.join(self.root, SLOT_REQUESTS))
+            with self._ops.scandir(base) as entries:
+                names = [entry.name for entry in entries if entry.is_dir()]
         except OSError:
             return []
-        return sorted(name for name in names if os.path.isdir(os.path.join(self.root, SLOT_REQUESTS, name)))
+        return sorted(names)
 
     def ensure_layout(self) -> None:
         for directory in (
@@ -333,21 +400,22 @@ class RelayQueue:
             self.peers_dir, self.archive_dir,
         ):
             os.makedirs(directory, exist_ok=True)
-        if not os.path.exists(self.manifest_path):
-            relay_store.atomic_write_json(self.manifest_path, {
+        if not self._ops.exists(self.manifest_path):
+            relay_store.atomic_write_json_via(self.manifest_path, {
                 'schema': RELAY_SCHEMA,
                 'layoutVersion': LAYOUT_VERSION,
-                'createdAt': relay_store.now_iso(),
+                'createdAt': relay_store.now_iso(wall_ms=float(self._wall()) * 1000.0),
                 'requiredFeatures': list(BASE_FEATURES),
-            })
+            }, self._ops)
 
     # --- 操作端侧 ---
     def submit(self, request: Request) -> str:
         """写入一条请求，返回其正式文件路径。"""
         self.ensure_layout()
         self._seq += 1
-        path = os.path.join(self.requests_dir, make_req_filename(request, self._seq))
-        relay_store.atomic_write_json(path, request.to_dict())
+        path = os.path.join(self.requests_dir, make_req_filename(
+            request, self._seq, wall_clock=self._wall))
+        relay_store.atomic_write_json_via(path, request.to_dict(), self._ops)
         if valid_peer_id(request.peer):
             self._append_fast(os.path.join(self.requests_dir, f'.from-{request.peer}.jsonl'),
                               {'file': os.path.basename(path), 'request': request.to_dict()})
@@ -358,8 +426,9 @@ class RelayQueue:
         pending: list[tuple[str, Request]] = []
         sources = set(source_peer_ids or [])
         try:
-            sources.update(name[6:-6] for name in os.listdir(self.requests_dir)
-                           if name.startswith('.from-') and name.endswith('.jsonl'))
+            with self._ops.scandir(self.requests_dir) as entries:
+                sources.update(entry.name[6:-6] for entry in entries
+                               if entry.name.startswith('.from-') and entry.name.endswith('.jsonl'))
         except OSError:
             pass
         for source in sources:
@@ -380,8 +449,8 @@ class RelayQueue:
                     continue
                 pending.append((os.path.join(self.requests_dir, filename), request))
         fast_ids = {request.reqId for _, request in pending}
-        for path in relay_store.list_messages(self.requests_dir, 'r-'):
-            data = relay_store.read_json(path)
+        for path in relay_store.list_messages(self.requests_dir, 'r-', file_ops=self._ops):
+            data = relay_store.read_json_via(path, self._ops)
             if not data:
                 continue
             request = Request.from_dict(data)
@@ -396,24 +465,25 @@ class RelayQueue:
 
     def has_result(self, req_id: str) -> bool:
         """幂等判定的依据：结果已存在即视为该请求已处理，不重复执行。"""
-        if req_id in self._completed_requests or os.path.isfile(self.result_path(req_id)):
+        if req_id in self._completed_requests or self._ops.exists(self.result_path(req_id)):
             return True
         return self._result_archived(req_id)
 
     def _result_archived(self, req_id):
         # 追加通知在重启后仍存在；已经消费并归档的结果也必须阻止重放。
-        current = datetime.now()
+        current = datetime.fromtimestamp(float(self._wall()), tz=timezone.utc).astimezone()
         previous = current.replace(day=1) - timedelta(days=1)
-        if any(os.path.isfile(os.path.join(self.archive_dir, stamp.strftime('%Y-%m'), f'{req_id}.json'))
+        if any(self._ops.exists(os.path.join(self.archive_dir, stamp.strftime('%Y-%m'),
+                                               f'{req_id}.json'))
                for stamp in (current, previous)):
             return True
         from . import relay_archive
-        return relay_archive.has_archived_result(self.archive_dir, req_id)
+        return relay_archive.has_archived_result(self.archive_dir, req_id, file_ops=self._ops)
 
     def write_result(self, result: Result) -> str:
         self.ensure_layout()
         path = self.result_path(result.reqId)
-        relay_store.atomic_write_json(path, result.to_dict())
+        relay_store.atomic_write_json_via(path, result.to_dict(), self._ops)
         self._completed_requests.add(result.reqId)
         self._append_fast(os.path.join(self.results_dir, '.replies.jsonl'), result.to_dict())
         return path
@@ -430,18 +500,17 @@ class RelayQueue:
         return Result.from_dict(data) if data else None
 
     # --- 归档与清理（各端只处理自己写的文件）---
-    @staticmethod
-    def _message_exists(path: str) -> bool:
+    def _message_exists(self, path: str) -> bool:
         """共享目录下的存在性判定：绕过 SMB 负缓存，容忍短时传播延迟。
 
         普通 ``os.path.isfile`` 对“从没打开过”的远端新文件会命中负缓存而误判
         缺失 —— 主控经 jsonl 快速通道读回执时从不打开独立文件，结果文件因此
-        一直滞留 ``results/``（实测近 2 万个）。这里用 ``relay_file_io`` 的
+        一直滞留 ``results/``（实测近 2 万个）。这里用 ``FileOps.stat`` 的
         无缓存 stat，并重试一次吸收属性传播延迟。
         """
         for _ in range(ARCHIVE_EXISTS_RETRIES):
             try:
-                relay_file_io.stat(path)
+                self._ops.stat(path)
                 return True
             except OSError:
                 time.sleep(ARCHIVE_EXISTS_RETRY_S)
@@ -451,34 +520,70 @@ class RelayQueue:
         """把已消费的消息移入 ``archive/<yyyy-mm>/``，不删除以保留审计痕迹。"""
         if not path or not self._message_exists(path):
             return None
-        target_dir = os.path.join(self.archive_dir, time.strftime('%Y-%m'))
+        month = datetime.fromtimestamp(float(self._wall()), tz=timezone.utc).astimezone().strftime('%Y-%m')
+        target_dir = os.path.join(self.archive_dir, month)
         os.makedirs(target_dir, exist_ok=True)
         target = os.path.join(target_dir, os.path.basename(path))
-        if os.path.exists(target):
+        if self._ops.exists(target):
             target = f'{target}.{uuid.uuid4().hex[:6]}'
         try:
-            os.replace(path, target)
+            self._ops.replace(path, target)
         except OSError:
             # 共享目录上 rename 偶尔因传播延迟失败，重试一次再放弃。
             try:
                 time.sleep(ARCHIVE_EXISTS_RETRY_S)
-                os.replace(path, target)
+                self._ops.replace(path, target)
             except OSError:
                 return None
         if os.path.dirname(path) == self.results_dir:
             self._fast_results.pop(os.path.basename(path).removesuffix('.json'), None)
         return target
 
-    def prune_archive(self, retention_days: int = ARCHIVE_RETENTION_DAYS) -> int:
-        cutoff = time.time() - max(1, int(retention_days)) * 86400
+    def prune_archive(self, retention_days: int = ARCHIVE_RETENTION_DAYS, *,
+                      server_clock=None, root: Optional[str] = None) -> int:
+        """按 ServerClock 清理过期归档；时钟无效时保守不清理（至少保留最近 5 份）。"""
+        root_key = root if root is not None else self.root
+        if server_clock is None:
+            # 旧调用兼容：没有 ServerClock 时退回本机墙钟（仅测试/旧路径）。
+            cutoff_ms = (time.time() - max(1, int(retention_days)) * 86400.0) * 1000.0
+            protected_count = 0
+        else:
+            if not server_clock.valid(root_key):
+                return 0
+            now_ms = server_clock.now_ms(root_key)
+            if now_ms is None:
+                return 0
+            cutoff_ms = now_ms - max(1, int(retention_days)) * 86400.0 * 1000.0
+            protected_count = SERVER_CLOCK_KEEP_ARCHIVES
+        entries: list[tuple[float, str]] = []
+        stack = [self.archive_dir]
+        while stack:
+            directory = stack.pop()
+            try:
+                with self._ops.scandir(directory) as items:
+                    for entry in items:
+                        if entry.is_dir():
+                            stack.append(entry.path)
+                        else:
+                            try:
+                                mtime_ms = self._ops.stat(entry.path).st_mtime * 1000.0
+                            except OSError:
+                                continue
+                            entries.append((mtime_ms, entry.path))
+            except OSError:
+                continue
+        entries.sort(key=lambda item: item[0])
+        # ServerClock 有效时无论是否过期都至少保留最近 5 份。
+        protected = set(path for _mtime, path in entries[-protected_count:]) \
+            if entries and protected_count else set()
         removed = 0
-        for dirpath, _dirnames, filenames in os.walk(self.archive_dir):
-            for name in filenames:
-                full = os.path.join(dirpath, name)
+        for mtime_ms, full in entries:
+            if full in protected:
+                continue
+            if mtime_ms < cutoff_ms:
                 try:
-                    if os.path.getmtime(full) < cutoff:
-                        os.remove(full)
-                        removed += 1
+                    self._ops.unlink(full)
+                    removed += 1
                 except OSError:
                     continue
         return removed

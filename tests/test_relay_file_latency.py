@@ -76,19 +76,20 @@ def run():
                 print('  [PASS] 重新确认立即重验，不等 30s 成功档')
                 # 对端端点变化（模拟重启/换部署）后，验证节奏同样立即到期：
                 # 挂着旧端点的已验证标记 + 未来复查时间，一轮刷新就强制重验。
-                with verify_node._io_lock:
-                    verify_node._connection_check_after['pc-b'] = time.monotonic() + 60
-                    verify_node._connection_verified['pc-b'] = (
-                        ('旧根目录', '旧实例', '旧启动代次'), time.monotonic())
-                    stale_not_due = not verify_node.connection_check_due('pc-b')
                 verify_calls = []
                 with patch.object(verify_node, 'verify_connection',
                                   side_effect=lambda peer: verify_calls.append(peer) or None):
+                    with verify_node._io_lock:
+                        verify_node._connection_check_after['pc-b'] = time.monotonic() + 60
+                        verify_node._connection_verified['pc-b'] = (
+                            ('旧根目录', '旧实例', '旧启动代次'), time.monotonic())
+                        stale_not_due = not verify_node.connection_check_due('pc-b')
                     harness.master._refresh_connections()
                     deadline = time.monotonic() + 3
-                    while time.monotonic() < deadline and verify_calls != ['pc-b']:
+                    while time.monotonic() < deadline and not verify_calls:
                         time.sleep(0.02)
-                assert stale_not_due and verify_calls == ['pc-b']
+                # 后台连接派发 50ms 也会并发触发（同一 stale 状态），只要求立即重验且仅针对 pc-b。
+                assert stale_not_due and verify_calls and set(verify_calls) == {'pc-b'}
                 verify_node._mark_connection_verified('pc-b')  # 恢复已验证状态供后续断言
                 print('  [PASS] 端点变化后验证节奏立即到期')
                 controller = harness.master
@@ -164,7 +165,9 @@ def run():
                     compat_entered.set()
                     compat_release.wait(5)
                 try:
-                    with patch.object(controller.node, '_publish_heartbeat_compat', slow_compat):
+                    # 阶段 2 稳态精简写：稳定 JSON 每 2 拍发布（慢兼容路径仅在兼容门控激活时）；
+                    # 阻塞稳定 JSON 写入时追加心跳（pulse）仍须持续更新。
+                    with patch.object(controller.node, '_publish_heartbeat_stable', slow_compat):
                         assert compat_entered.wait(3), '未进入慢兼容心跳发布'
                         before = relay.read_peers(controller.node.queue.peers_dir)['pc-a'].heartbeatAt
                         assert _wait_until(lambda: relay.read_peers(controller.node.queue.peers_dir)['pc-a'].heartbeatAt != before, 3), \
@@ -172,7 +175,7 @@ def run():
                         assert not compat_release.is_set()
                 finally:
                     compat_release.set()
-                print('  [PASS] 兼容JSON发布及快照清理挂起时追加心跳仍更新')
+                print('  [PASS] 稳定心跳 JSON 发布及快照清理挂起时追加心跳仍更新')
                 # 共享目录发现被挂起时，首次终端请求仍须走独立控制循环。
                 discovery_entered = threading.Event()
                 discovery_release = threading.Event()

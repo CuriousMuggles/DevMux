@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from typing import Callable, Optional
 
 import relay
@@ -102,13 +103,13 @@ class NodeRemoteMixin:
 
     def wait_for_peer_heartbeat(self, peer_id, timeout=3.0):
         """大文件发布后等待独立读端观察新进展；不投递请求、不延长在线期限。"""
-        deadline = time.monotonic() + max(0.0, float(timeout))
+        deadline = self.monotonic_clock() + max(0.0, float(timeout))
         while not self._stop_flag.is_set():
             if self._pairing_blocks(peer_id):
                 return False
             if not self._peer_offline_reason(peer_id):
                 return True
-            if time.monotonic() >= deadline:
+            if self.monotonic_clock() >= deadline:
                 return False
             self._stop_flag.wait(0.05)
         return False
@@ -140,6 +141,134 @@ class NodeRemoteMixin:
     def all_devices(self) -> list[dict]:
         """统一设备视图：主控的窗口里本地设备与远端设备同列。"""
         return self.local_devices() + self.remote_devices()
+
+    def _stamp_clock_fields(self, request, target: str, *, probe_epoch=None) -> None:
+        """按当前 PairClock 估计给请求盖上时钟字段（legacy 模式不写任何新字段）。"""
+        if self._clock_legacy:
+            request.clockSynced = None
+            request.clockOffsetMs = None
+            request.clockEpoch = None
+            request._clock_key_present = False
+            return
+        request._clock_key_present = True
+        if probe_epoch is not None:
+            request.clockSynced = False
+            request.clockOffsetMs = None
+            request.clockEpoch = int(probe_epoch)
+            return
+        estimate = self.session_clock.estimate(target)
+        epoch = int(estimate.epoch) if int(estimate.epoch or 0) >= 1 else 1
+        request.clockEpoch = epoch
+        if estimate.synced and not estimate.degraded and estimate.offset_ms is not None:
+            request.clockSynced = True
+            # 下发语义：发送方墙钟 − 接收方墙钟 = 本机 − 对端 = -offset(对端−本机)。
+            request.clockOffsetMs = -float(estimate.offset_ms)
+        else:
+            request.clockSynced = False
+            request.clockOffsetMs = None
+
+    def _clock_request_expired(self, request) -> bool:
+        deadline = relay._epoch_ms(request.expiresAt)
+        if deadline <= 0:
+            return True
+        return float(self.wall_clock()) * 1000.0 > deadline
+
+    def _clock_sync_failed_result(self, req_id: str, target: str) -> relay.Result:
+        return relay.Result(
+            reqId=req_id, status=relay.STATUS_ERROR,
+            error=relay.CLOCK_SYNC_FAILED_MESSAGE, agentId=target,
+            finishedAt=self._now_iso(),
+            extra={'reasonCode': relay.REASON_CLOCK_SYNC_FAILED, 'retryable': True},
+        )
+
+    def _clone_request_for_retry(self, request: relay.Request) -> relay.Request:
+        """未知钟差重试：新 reqId，payload 与 createdAt/expiresAt 保持不变（不续期）。"""
+        clone = relay.Request(
+            reqId=uuid.uuid4().hex[:16],
+            kind=request.kind,
+            peer=request.peer,
+            device=dict(request.device or {}),
+            payload=dict(request.payload or {}),
+            createdAt=request.createdAt,
+            expiresAt=request.expiresAt,
+        )
+        clone._clock_key_present = True
+        return clone
+
+    def _run_clock_probe(self, target: str, timeout: float) -> bool:
+        """对 peer 做一次短超时单飞 check-connection 握手（忽略普通退避）。"""
+        guard = getattr(self, '_clock_probe_guard', None)
+        locks = getattr(self, '_clock_probe_locks', None)
+        if guard is None or locks is None:
+            guard = self._clock_probe_guard = threading.Lock()
+            locks = self._clock_probe_locks = {}
+        with guard:
+            lock = locks.setdefault(target, threading.Lock())
+        with lock:
+            estimate = self.session_clock.estimate(target)
+            if (estimate.synced and not estimate.degraded
+                    and (estimate.age_ms is None or estimate.age_ms < 1000.0)):
+                return True
+            self._note_connection_event(target)
+            result = self.verify_connection(target, timeout=max(0.2, float(timeout)))
+            if not result.ok:
+                return False
+            estimate = self.session_clock.estimate(target)
+            return bool(estimate.synced and not estimate.degraded)
+
+    def _wait_request_result(self, queue, request, target, deadline, use_journal, kind):
+        """等待一条请求的回执（单调截止）；返回 Result 或 None 表示超时/中止。"""
+        waiting = getattr(queue, 'wait_result', None) if use_journal else None
+        if waiting is not None:
+            runtime = getattr(queue, 'runtime', None)
+            while True:
+                if self._stop_flag.is_set():
+                    return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
+                        error='中转节点已停止，本次等待已取消', agentId=target,
+                        finishedAt=self._now_iso(), extra={'localCancelled': True})
+                try:
+                    result = waiting(request.reqId, deadline=deadline, stop_flag=self._stop_flag)
+                except (OSError, ValueError, relay_journal.sqlite3.Error) as exc:
+                    return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
+                        error=f'控制日志回执未确认，不会自动重发：{exc}',
+                        agentId=target, finishedAt=self._now_iso(),
+                        extra={'outcomeUnknown': True, 'journalError': True})
+                if result is not None:
+                    return result
+                if self._stop_flag.is_set():
+                    return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
+                        error='中转节点已停止，本次等待已取消', agentId=target,
+                        finishedAt=self._now_iso(), extra={'localCancelled': True})
+                if runtime is None or runtime.closed or self.monotonic_clock() >= deadline:
+                    return None
+        while self.monotonic_clock() < deadline:
+            if self._stop_flag.is_set():
+                return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
+                    error='中转节点已停止，本次等待已取消', agentId=target,
+                    finishedAt=self._now_iso(), extra={'localCancelled': True})
+            # 日志回执按reqId从本机持久收件箱取回，旧端继续读独立文件。
+            try:
+                result = queue.read_result(request.reqId)
+            except (OSError, ValueError, relay_journal.sqlite3.Error) as exc:
+                if not use_journal:
+                    raise
+                return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
+                    error=f'控制日志回执未确认，不会自动重发：{exc}',
+                    agentId=target, finishedAt=self._now_iso(),
+                    extra={'outcomeUnknown': True, 'journalError': True})
+            if result is not None:
+                # 回执已经读到，网络归档失败或缓慢不应延迟终端就绪。
+                try:
+                    if not use_journal:
+                        future = self._archive_pool.submit(queue.archive_file, queue.result_path(request.reqId))
+                        with self._archive_lock:
+                            self._archive_futures.add(future)
+                        future.add_done_callback(self._archive_finished)
+                except RuntimeError:
+                    pass  # 节点正在停止，保留回执供后续清理。
+                return result
+            self._stop_flag.wait(0.05)
+        return None
 
     def submit(
         self,
@@ -173,7 +302,7 @@ class NodeRemoteMixin:
         if self._stop_flag.is_set():
             return relay.Result(reqId='', status=relay.STATUS_ERROR,
                 error='中转节点已停止，本次操作已取消', agentId=target,
-                finishedAt=relay.now_iso(), extra={'localCancelled': True})
+                finishedAt=self._now_iso(), extra={'localCancelled': True})
         pair_reason = self._pairing_blocks(target)
         if not pair_reason and self.pairing_required:
             trusted, reason = self.trust.check(target, self._peer_fingerprint(target))
@@ -184,7 +313,7 @@ class NodeRemoteMixin:
             return relay.Result(
                 reqId='', status=relay.STATUS_ERROR,
                 error=f'已取消本次操作：{pair_reason}',
-                agentId=target, finishedAt=relay.now_iso(),
+                agentId=target, finishedAt=self._now_iso(),
                 extra={'unpaired': True},
             )
         offline_reason = self._peer_offline_reason(target)
@@ -193,13 +322,15 @@ class NodeRemoteMixin:
             return relay.Result(
                 reqId='', status=relay.STATUS_ERROR,
                 error=f'从机 {target} 当前离线，已取消本次操作：{offline_reason}',
-                agentId=target, finishedAt=relay.now_iso(),
+                agentId=target, finishedAt=self._now_iso(),
                 extra={'peerOffline': True},
             )
         beat = self._peers.get(target)
         use_journal = self.control_journal and beat is not None and beat.controlJournal == relay_journal.VERSION
         queue = (self._journal_queue(target, sending=True) if use_journal
-                 else relay.RelayQueue.for_peer(self.channel_root(target), target))
+                 else relay.RelayQueue.for_peer(
+                     self.channel_root(target), target, file_ops=self.file_ops,
+                     wall_clock=self.wall_clock, monotonic_clock=self.monotonic_clock))
         record = self.pairing.get(self._node_id_for(target))
         # 已确认的历史关系只补齐代次，不把旧身份信任升级成实例配对。
         if record and record.is_paired and not record.connectionId:
@@ -211,56 +342,62 @@ class NodeRemoteMixin:
         request = relay.new_request(
             kind, self.peer_id, device=dict(device or {}), payload=request_payload,
             ttl_s=float(ttl_s or max(relay.DEFAULT_REQUEST_TTL_S, float(timeout) + 10.0)),
+            wall_clock=self.wall_clock,
         )
-        try:
-            queue.submit(request)
-        except (OSError, ValueError, relay_journal.sqlite3.Error) as exc:
-            if not use_journal:
-                raise
-            return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
-                error=f'控制日志投递未确认，不会自动重发或切换通道：{exc}',
-                agentId=target, finishedAt=relay.now_iso(),
-                extra={'outcomeUnknown': True, 'journalError': True})
-        # 终端每次读写都记事件会产生界面广播与日志风暴，拖慢交互。
-        if kind != relay.KIND_WINDOWS or (payload or {}).get('action') not in {
-                'session_read', 'session_write', 'session_resize'}:
-            self._emit('info', f'下发 {kind} → {target}（reqId {request.reqId}）：'
-                              f'{payload.get("argv") if payload else ""}')
-
-        deadline = time.time() + max(0.5, float(timeout))
-        while time.time() < deadline:
-            if self._stop_flag.is_set():
-                return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
-                    error='中转节点已停止，本次等待已取消', agentId=target,
-                    finishedAt=relay.now_iso(), extra={'localCancelled': True})
-            # 日志回执按reqId从本机持久收件箱取回，旧端继续读独立文件。
+        deadline = self.monotonic_clock() + max(0.5, float(timeout))
+        is_probe = kind == relay.KIND_CHECK_CONNECTION
+        allow_clock_retry = (not self._clock_legacy) and not is_probe
+        probe_epoch = None
+        if is_probe and not self._clock_legacy:
+            probe_epoch = self.session_clock.start_probe(target)
+        attempts = 0
+        current = request
+        while True:
+            self._stamp_clock_fields(current, target, probe_epoch=probe_epoch if is_probe else None)
             try:
-                result = queue.read_result(request.reqId)
+                queue.submit(current)
             except (OSError, ValueError, relay_journal.sqlite3.Error) as exc:
                 if not use_journal:
                     raise
-                return relay.Result(reqId=request.reqId, status=relay.STATUS_ERROR,
-                    error=f'控制日志回执未确认，不会自动重发：{exc}',
-                    agentId=target, finishedAt=relay.now_iso(),
+                return relay.Result(reqId=current.reqId, status=relay.STATUS_ERROR,
+                    error=f'控制日志投递未确认，不会自动重发或切换通道：{exc}',
+                    agentId=target, finishedAt=self._now_iso(),
                     extra={'outcomeUnknown': True, 'journalError': True})
-            if result is not None:
-                # 回执已经读到，网络归档失败或缓慢不应延迟终端就绪。
-                try:
-                    if not use_journal:
-                        future = self._archive_pool.submit(queue.archive_file, queue.result_path(request.reqId))
-                        with self._archive_lock:
-                            self._archive_futures.add(future)
-                        future.add_done_callback(self._archive_finished)
-                except RuntimeError:
-                    pass  # 节点正在停止，保留回执供后续清理。
-            if result is not None:
+            # 终端每次读写都记事件会产生界面广播与日志风暴，拖慢交互。
+            if attempts == 0 and (kind != relay.KIND_WINDOWS or (payload or {}).get('action') not in {
+                    'session_read', 'session_write', 'session_resize'}):
+                self._emit('info', f'下发 {kind} → {target}（reqId {request.reqId}）：'
+                                  f'{payload.get("argv") if payload else ""}')
+            result = self._wait_request_result(queue, current, target, deadline, use_journal, kind)
+            if result is None:
+                return relay.Result(
+                    reqId=current.reqId, status=relay.STATUS_ERROR,
+                    error=f'等待从机 {target} 响应超时（{timeout:g}s）',
+                    agentId=target, finishedAt=self._now_iso(), extra={'localTimeout': True},
+                )
+            clock_unsynced = bool(result.extra and result.extra.get('clockUnsynced') is True)
+            if not (clock_unsynced and current.has_clock_fields and allow_clock_retry):
                 return result
-            self._stop_flag.wait(0.05)
-        return relay.Result(
-            reqId=request.reqId, status=relay.STATUS_ERROR,
-            error=f'等待从机 {target} 响应超时（{timeout:g}s）',
-            agentId=target, finishedAt=relay.now_iso(), extra={'localTimeout': True},
-        )
+            # 未知钟差 fail-safe：原 TTL 已过直接按既有过期错误返回，不重试。
+            if self._clock_request_expired(current):
+                return relay.Result(
+                    reqId=current.reqId, status=relay.STATUS_EXPIRED,
+                    error='请求已过期，未执行', agentId=target,
+                    finishedAt=self._now_iso(),
+                )
+            if attempts >= relay.CLOCK_RETRY_MAX:
+                return self._clock_sync_failed_result(current.reqId, target)
+            remaining = deadline - self.monotonic_clock()
+            if remaining <= 0:
+                return self._clock_sync_failed_result(current.reqId, target)
+            if not self._run_clock_probe(target, min(relay.CLOCK_HANDSHAKE_TIMEOUT_S, remaining)):
+                return self._clock_sync_failed_result(current.reqId, target)
+            if self._stop_flag.is_set():
+                return relay.Result(reqId=current.reqId, status=relay.STATUS_ERROR,
+                    error='中转节点已停止，本次等待已取消', agentId=target,
+                    finishedAt=self._now_iso(), extra={'localCancelled': True})
+            attempts += 1
+            current = self._clone_request_for_retry(request)
 
     def _archive_finished(self, future):
         with self._archive_lock:
@@ -301,7 +438,7 @@ class NodeRemoteMixin:
         if not STREAM_ID_RE.match(str(stream_id)):
             return relay.Result(
                 reqId='', status=relay.STATUS_REJECTED,
-                error=f'流标识非法：{stream_id!r}', finishedAt=relay.now_iso(),
+                error=f'流标识非法：{stream_id!r}', finishedAt=self._now_iso(),
             )
         device = {'key': str(device_key), 'serial': str(device_key).split(':', 1)[0]}
         return self.submit(
@@ -315,26 +452,45 @@ class NodeRemoteMixin:
             peer_id, relay.KIND_STOP_LOG, payload={'streamId': stream_id}, timeout=timeout,
         )
 
-    def read_remote_stream(self, peer_id: str, stream_id: str, limit: int = STREAM_READ_LIMIT):
+    def _stream_queue(self, peer_id: str) -> relay.RelayQueue:
+        root = self.channel_root(peer_id)
+        key = (root, str(peer_id))
+        lock = getattr(self, '_stream_queue_lock', None)
+        if lock is None:
+            lock = self._stream_queue_lock = threading.Lock()
+        with lock:
+            queues = getattr(self, '_stream_queues', None)
+            if queues is None:
+                queues = self._stream_queues = {}
+            queue = queues.get(key)
+            if queue is None:
+                queue = relay.RelayQueue.for_peer(
+                    root, peer_id, file_ops=self.file_ops,
+                    wall_clock=self.wall_clock, monotonic_clock=self.monotonic_clock)
+                queues[key] = queue
+            return queue
+
+    def read_remote_stream(self, peer_id: str, stream_id: str, limit: int = STREAM_READ_LIMIT,
+                           *, stat_check: bool = True):
         """增量读远端流：返回 ``(新字节, 新offset, 是否被重建)``。
 
         游标由本端持有；``size < offset`` 说明流文件被重建，offset 已归零重读。
+        ``stat_check=False`` 时空读不额外 stat，由调用方按 1s 限频决定何时允许。
         """
         target = relay.check_peer_id(peer_id, '目标从机标识')
         cache_key = (target, stream_id)
         tail = self._tails.get(cache_key)
         if tail is None:
-            queue = relay.RelayQueue.for_peer(self.channel_root(target), target)
+            queue = self._stream_queue(target)
             tail = queue.stream(stream_id).output_tail(0)
             self._tails[cache_key] = tail
         with self._tail_locks.setdefault(cache_key, threading.Lock()):
-            data = tail.read_new(limit)
+            data = tail.read_new(limit, stat_check=stat_check)
             rebuilt = tail.rebuilt
         return data, tail.offset, rebuilt
 
     def read_remote_stream_meta(self, peer_id: str, stream_id: str) -> Optional[dict]:
-        queue = relay.RelayQueue.for_peer(self.channel_root(peer_id), peer_id)
-        return queue.stream(stream_id).read_meta()
+        return self._stream_queue(peer_id).stream(stream_id).read_meta()
 
     # --- 从机：本机正在为对端提供的会话 ---
     def served_sessions(self) -> list[dict]:
@@ -353,8 +509,7 @@ class NodeRemoteMixin:
     # --- 主控：远端终端会话 ---
     def read_remote_meta(self, peer_id: str, stream_id: str) -> Optional[dict]:
         target = relay.check_peer_id(peer_id, '目标从机标识')
-        queue = relay.RelayQueue.for_peer(self.channel_root(target), target)
-        return queue.stream(stream_id).read_meta(report_missing=True)
+        return self._stream_queue(target).stream(stream_id).read_meta(report_missing=True)
 
     def attach_remote_session(
         self,
@@ -370,20 +525,34 @@ class NodeRemoteMixin:
         if not relay_session.valid_session_id(stream_id):
             raise ValueError(f'会话标识非法：{stream_id!r}')
         self.detach_remote_session(target, stream_id)
+        holder = []
+
+        def read_stream():
+            reader = holder[0] if holder else None
+            allow_stat = reader.wants_stat() if reader is not None else True
+            return self.read_remote_stream(target, stream_id, stat_check=allow_stat)
+
         reader = relay_session.RemoteSessionReader(
             target, stream_id,
-            read_stream=lambda: self.read_remote_stream(target, stream_id),
+            read_stream=read_stream,
             read_meta=lambda: self.read_remote_meta(target, stream_id),
             on_output=on_output,
             on_exit=on_exit,
             on_event=on_event or self._emit,
+            monotonic_clock=self.monotonic_clock,
+            file_ops=self.file_ops,
         )
+        holder.append(reader)
         self._readers[(target, stream_id)] = reader
         reader.start()
         return reader
 
     def detach_remote_session(self, peer_id: str, stream_id: str) -> bool:
-        """停止本端读取线程（不发关闭请求）。"""
+        """停止本端读取线程（不发关闭请求），并释放该会话的输入追加句柄。"""
+        try:
+            self._stream_queue(str(peer_id)).release_stream(str(stream_id))
+        except Exception:
+            pass
         reader = self._readers.pop((str(peer_id), str(stream_id)), None)
         if reader is None:
             return False
@@ -406,7 +575,7 @@ class NodeRemoteMixin:
         if not relay_session.valid_session_id(stream_id):
             return relay.Result(
                 reqId='', status=relay.STATUS_REJECTED,
-                error=f'会话标识非法：{stream_id!r}', finishedAt=relay.now_iso(),
+                error=f'会话标识非法：{stream_id!r}', finishedAt=self._now_iso(),
             )
         device = {'key': str(device_key), 'serial': str(device_key).split(':', 1)[0]}
         result = self.submit(
@@ -428,7 +597,7 @@ class NodeRemoteMixin:
         target = relay.check_peer_id(peer_id, '目标从机标识')
         if self._pairing_blocks(target):
             return False
-        queue = relay.RelayQueue.for_peer(self.channel_root(target), target)
+        queue = self._stream_queue(target)
         # 每条输入流独立串行，不能与心跳、设备枚举及控制回执共用网络 IO 锁。
         with self._input_locks.setdefault((target, stream_id), threading.Lock()):
             return queue.stream(stream_id).input_writer().append(bytes(data))
@@ -446,6 +615,10 @@ class NodeRemoteMixin:
         self, peer_id: str, stream_id: str, *, timeout: float = 5.0, reason: str = '',
     ) -> relay.Result:
         self.detach_remote_session(peer_id, stream_id)
+        try:
+            self._stream_queue(str(peer_id)).release_stream(str(stream_id))
+        except Exception:
+            pass
         return self.submit(
             peer_id, relay.KIND_CLOSE_SESSION,
             payload={'streamId': stream_id, 'reason': reason}, timeout=timeout,

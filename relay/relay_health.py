@@ -5,12 +5,20 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import (
     asdict,
     dataclass,
     field,
 )
 from typing import NamedTuple, Optional
+
+from .relay_constants import (
+    ONLINE_READ_FAIL_STALE_MS,
+    ONLINE_STALE_MAX_MS,
+    ONLINE_STALE_MIN_MS,
+)
 
 from .relay_constants import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -33,6 +41,202 @@ from .relay_heartbeat import (
 )
 from . import relay_store
 from .relay_trust import TrustStore
+
+
+# ----------------------------------------------------------------------
+# 唯一在线裁决（PeerOnlineResolver）
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class OnlineState:
+    """对端在线结论：``state`` ∈ live/stale/unknown，``live`` 为有效在线判定。"""
+
+    state: str = 'unknown'
+    live: bool = False
+    provisional: bool = False
+    reason: str = ''
+    last_success_mono: Optional[float] = None
+    last_advance_mono: Optional[float] = None
+    identity: tuple = ()
+
+
+class PeerOnlineResolver:
+    """全节点唯一在线裁决：成功读推进、读失败、临时在线与自适应停滞阈值。
+
+    - 成功读且序号推进 → live；序号停滞超过 ``threshold_ms``（3s..15s，随最近
+      5 次观测间隔自适应）→ stale；
+    - 读失败不计入停滞；连续失败（含读超时）>15s → stale；之前保持 unknown，
+      effective ``live`` 延续上次结论（不因瞬时失败闪断）；
+    - 临时在线：首见身份且调用方判定 pulse 新鲜（ServerClock 有效）→ live +
+      provisional，窗口内仍未观察到推进 → stale。
+    """
+
+    def __init__(self, *, monotonic_clock=time.monotonic,
+                 heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S):
+        self._mono = monotonic_clock
+        self.heartbeat_interval_s = float(heartbeat_interval_s)
+        self._lock = threading.Lock()
+        self._peers: dict[str, dict] = {}
+
+    def _now(self, mono=None) -> float:
+        return float(self._mono() if mono is None else mono)
+
+    def _entry(self, peer_id: str) -> dict:
+        entry = self._peers.get(peer_id)
+        if entry is None:
+            entry = {
+                'identity': None,
+                'last_seq': None,
+                'first_seen': None,
+                'last_success': None,
+                'last_advance': None,
+                'advance_gaps_ms': [],
+                'failure_since': None,
+                'admitted': False,
+                'provisional': False,
+                'provisional_deadline': None,
+                'effective_live': False,
+                'reason': '',
+            }
+            self._peers[peer_id] = entry
+        return entry
+
+    @staticmethod
+    def _identity(beat) -> tuple:
+        return (str(getattr(beat, 'nodeId', '') or ''),
+                int(getattr(beat, 'pid', 0) or 0),
+                str(getattr(beat, 'startedAt', '') or ''))
+
+    def forget(self, peer_id: str) -> None:
+        with self._lock:
+            self._peers.pop(str(peer_id), None)
+
+    def observe(self, peer_id: str, beat, *, mono=None, provisional_eligible: bool = False) -> OnlineState:
+        """成功读到心跳（含 pulse 推进/未推进）。"""
+        now = self._now(mono)
+        peer = str(peer_id)
+        identity = self._identity(beat)
+        seq = int(getattr(beat, 'heartbeatSeq', 0) or 0)
+        with self._lock:
+            entry = self._entry(peer)
+            if entry['identity'] != identity:
+                # 身份/端点代次变化：旧序列与临时在线作废，从首见重新计时。
+                entry.update(
+                    identity=identity, last_seq=None, first_seen=now, last_success=now,
+                    last_advance=None, advance_gaps_ms=[], failure_since=None,
+                    admitted=False, provisional=False, provisional_deadline=now,
+                    effective_live=False, reason='new-identity',
+                )
+            entry['last_success'] = now
+            entry['failure_since'] = None
+            if seq <= 0:
+                # 旧端无序号：交给 legacy 判定（调用方按旧 age 逻辑决定在线）。
+                entry['reason'] = 'legacy'
+                return self._state_locked(peer, entry, now)
+            if entry['last_seq'] is None:
+                entry['last_seq'] = seq
+                if entry['first_seen'] is None:
+                    entry['first_seen'] = now
+                if provisional_eligible:
+                    entry['provisional'] = True
+                    window_ms = max(2.0 * self.heartbeat_interval_s, 2.5) * 1000.0
+                    entry['provisional_deadline'] = now + window_ms / 1000.0
+                    entry['effective_live'] = True
+                    entry['reason'] = 'provisional'
+                else:
+                    entry['reason'] = 'waiting-advance'
+                return self._state_locked(peer, entry, now)
+            if seq > entry['last_seq']:
+                previous_advance = entry['last_advance']
+                if previous_advance is not None:
+                    gap_ms = max(0.0, (now - previous_advance) * 1000.0)
+                    entry['advance_gaps_ms'].append(gap_ms)
+                    entry['advance_gaps_ms'] = entry['advance_gaps_ms'][-5:]
+                entry['last_seq'] = seq
+                entry['last_advance'] = now
+                entry['admitted'] = True
+                entry['provisional'] = False
+                entry['provisional_deadline'] = None
+                entry['effective_live'] = True
+                entry['reason'] = 'sequence-advance'
+            return self._state_locked(peer, entry, now)
+
+    def note_read_failure(self, peer_id: str, *, mono=None, reason: str = 'read-failed') -> OnlineState:
+        """记录一次读失败/读超时；不修改 last_advance，失败超 15s 才判 stale。"""
+        now = self._now(mono)
+        peer = str(peer_id)
+        with self._lock:
+            entry = self._entry(peer)
+            if entry['failure_since'] is None:
+                entry['failure_since'] = now
+            if reason and entry['reason'] not in ('read-failed-timeout',):
+                entry['reason'] = reason
+            return self._state_locked(peer, entry, now)
+
+    def _threshold_ms(self, entry: dict) -> float:
+        gaps = entry.get('advance_gaps_ms') or []
+        max_gap = max(gaps) if gaps else 0.0
+        return min(ONLINE_STALE_MAX_MS, max(ONLINE_STALE_MIN_MS, ONLINE_STALE_MIN_MS + 2.0 * max_gap))
+
+    def _state_locked(self, peer: str, entry: dict, now: float) -> OnlineState:
+        identity = tuple(entry.get('identity') or ())
+        last_success = entry.get('last_success')
+        last_advance = entry.get('last_advance')
+        # 1) 连续读失败 > 15s → 确认离线。
+        failure_since = entry.get('failure_since')
+        if failure_since is not None and (now - failure_since) * 1000.0 > ONLINE_READ_FAIL_STALE_MS:
+            entry['effective_live'] = False
+            entry['provisional'] = False
+            entry['reason'] = 'read-failure-timeout'
+            return OnlineState('stale', False, False, 'read-failure-timeout',
+                               last_success, last_advance, identity)
+        # 2) 读失败 <15s 或从未成功：unknown（effective live 延续上次结论）。
+        if failure_since is not None:
+            live = bool(entry.get('effective_live')) and bool(entry.get('admitted') or entry.get('provisional'))
+            return OnlineState('unknown', live, False, entry.get('reason') or 'read-failed',
+                               last_success, last_advance, identity)
+        if last_success is None:
+            return OnlineState('unknown', False, False, 'no-observation',
+                               None, None, identity)
+        # 3) 临时在线：窗口内未观察到推进 → stale；窗口内保持 live+provisional。
+        if entry.get('provisional'):
+            deadline = entry.get('provisional_deadline') or 0.0
+            if now <= deadline:
+                return OnlineState('live', True, True, 'provisional',
+                                   last_success, last_advance, identity)
+            entry['provisional'] = False
+            entry['effective_live'] = False
+            entry['reason'] = 'provisional-expired'
+            return OnlineState('stale', False, False, 'provisional-expired',
+                               last_success, last_advance, identity)
+        # 4) 已观察到推进：按自适应阈值判停滞。
+        if entry.get('admitted') and last_advance is not None:
+            stalled_ms = (now - last_advance) * 1000.0
+            limit = self._threshold_ms(entry)
+            if stalled_ms > limit:
+                entry['effective_live'] = False
+                entry['reason'] = 'sequence-stalled'
+                return OnlineState('stale', False, False, 'sequence-stalled',
+                                   last_success, last_advance, identity)
+            return OnlineState('live', True, False, 'live',
+                               last_success, last_advance, identity)
+        return OnlineState('unknown', bool(entry.get('effective_live')),
+                           False, entry.get('reason') or 'waiting-advance',
+                           last_success, last_advance, identity)
+
+    def state(self, peer_id: str, *, mono=None) -> OnlineState:
+        now = self._now(mono)
+        peer = str(peer_id)
+        with self._lock:
+            entry = self._peers.get(peer)
+            if entry is None:
+                return OnlineState()
+            return self._state_locked(peer, entry, now)
+
+    def states(self, *, mono=None) -> dict[str, OnlineState]:
+        now = self._now(mono)
+        with self._lock:
+            return {peer: self._state_locked(peer, entry, now)
+                    for peer, entry in self._peers.items()}
 
 
 # ----------------------------------------------------------------------
@@ -69,6 +273,8 @@ def arbitrate_roles(
     accepted_master_ids: Optional[list] = None,
     now: Optional[float] = None,
     skew_ms: float = 0.0,
+    monotonic_clock=time.monotonic,
+    online_map: Optional[dict] = None,
 ) -> RoleArbitration:
     """把「本机声明的角色 + 所有对端声明的角色」仲裁成一主多从拓扑。
 
@@ -100,10 +306,16 @@ def arbitrate_roles(
 
     masters = sorted(pid for pid, role in roster.items() if role == ROLE_MASTER)
     slaves = sorted(pid for pid, role in roster.items() if role != ROLE_MASTER)
-    online_masters = sorted(
-        pid for pid in masters
-        if pid == self_id or not peers[pid].is_stale(interval_s, now, skew_ms=skew_ms)
-    )
+    mono_now = float(monotonic_clock())
+
+    def _peer_online(pid: str) -> bool:
+        if pid == self_id:
+            return True
+        if online_map is not None and pid in online_map:
+            return bool(online_map[pid])
+        return not peers[pid].is_stale(interval_s, now, skew_ms=skew_ms, mono_now=mono_now)
+
+    online_masters = sorted(pid for pid in masters if _peer_online(pid))
     stale_masters = [pid for pid in masters if pid not in set(online_masters)]
 
     accepted = [str(pid) for pid in (accepted_master_ids or []) if pid]
@@ -328,7 +540,8 @@ class _PeerScan(NamedTuple):
 
 
 def _scan_peers(*, peers, self_id, self_fingerprint, self_pid, self_started_at,
-                interval_s, now, server_skew_ms, self_node_id='') -> _PeerScan:
+                interval_s, now, server_skew_ms, self_node_id='',
+                mono_now=None, online_states: Optional[dict] = None) -> _PeerScan:
     """判定每个心跳的时效与身份，先分出「谁在线、谁是幽灵」。
 
     ``ghosts`` 是本机自己放弃的旧标识（同机改过「本机标识」留下的残留心跳）；
@@ -352,7 +565,12 @@ def _scan_peers(*, peers, self_id, self_fingerprint, self_pid, self_started_at,
         beat = peers[peer_id]
         # 先算时效：它既是「在不在线」，也是幽灵判定的**一票否决**（还在跳的同机
         # 实例是兄弟，不是本机放弃的旧身份 —— 见 is_self_ghost 的 beat_alive）。
-        alive = not beat.is_stale(interval_s, now, skew_ms=skew)
+        if online_states is not None and peer_id in online_states:
+            state = online_states[peer_id]
+            alive = bool(getattr(state, 'live', False)) if getattr(beat, 'heartbeatSeq', 0) > 0 \
+                else not beat.is_stale(interval_s, now, skew_ms=skew, mono_now=mono_now)
+        else:
+            alive = not beat.is_stale(interval_s, now, skew_ms=skew, mono_now=mono_now)
         if is_self_ghost(
             beat, self_fingerprint=self_fingerprint, self_peer_id=self_id,
             self_node_id=self_node_id, self_pid=self_pid,
@@ -385,8 +603,23 @@ def _scan_peers(*, peers, self_id, self_fingerprint, self_pid, self_started_at,
     return _PeerScan(skew=skew, entries=entries, ghosts=ghosts, superseded=superseded)
 
 
+def _view_age_ms(beat, now, skew, mono_now, online_states, peer_id) -> float:
+    """视图年龄：序列尚未推进时退回最近一次成功观测时间，保证离线年龄可展示。"""
+    age = beat.age_ms(now, skew_ms=skew, mono_now=mono_now)
+    if age >= 0:
+        return age
+    state = (online_states or {}).get(peer_id)
+    last_success = getattr(state, 'last_success_mono', None)
+    if last_success is not None and mono_now is not None:
+        return max(0.0, (float(mono_now) - float(last_success)) * 1000.0)
+    if last_success is not None:
+        return 0.0
+    return age
+
+
 def _build_peer_views(*, entries, superseded, now, skew,
-                      trust, pairing_enabled, paired_node_ids):
+                      trust, pairing_enabled, paired_node_ids, mono_now=None,
+                      online_states: Optional[dict] = None):
     """过滤后建对端视图，顺带分出未配对实例。
 
     未配对实例既不进 ``views`` 也不进仲裁，只作为提示材料（模型 A，见 ``docs/v6`` §9）。
@@ -412,7 +645,7 @@ def _build_peer_views(*, entries, superseded, now, skew,
                     'role': normalize_role(beat.role),
                     'roleLabel': role_label(beat.role),
                     'online': online,
-                    'ageMs': beat.age_ms(now, skew_ms=skew),
+                    'ageMs': beat.age_ms(now, skew_ms=skew, mono_now=mono_now),
                     'host': beat.host,
                     'deviceCount': len(beat.devices),
                     # 老版本对端不上报实例键：不是「另一个实例」，而是「版本过旧」。
@@ -431,7 +664,7 @@ def _build_peer_views(*, entries, superseded, now, skew,
             deviceCount=len(beat.devices),
             devices=list(beat.devices),
             heartbeatAt=beat.heartbeatAt,
-            ageMs=beat.age_ms(now, skew_ms=skew),
+            ageMs=_view_age_ms(beat, now, skew, mono_now, online_states, peer_id),
             carrier=beat.carrier,
             fingerprint=beat.fingerprint,
             host=beat.host,
@@ -443,7 +676,8 @@ def _build_peer_views(*, entries, superseded, now, skew,
 
 
 def _apply_arbitration(health, *, peers, ghosts, superseded, unpaired_ids, views,
-                       self_id, self_role, interval_s, accepted_master_ids, now, skew):
+                       self_id, self_role, interval_s, accepted_master_ids, now, skew,
+                       monotonic_clock=time.monotonic, online_map=None):
     """做角色仲裁，并把结果写进 ``health``；返回仲裁对象供提示层使用。"""
     # 仲裁也不能看见自己的旧身份：那条心跳的角色是改之前那个，留在名单里会让从机
     # 以为自己有个「待确认的主控端」（或者反过来判成角色冲突、直接停摆透传）。
@@ -455,7 +689,7 @@ def _apply_arbitration(health, *, peers, ghosts, superseded, unpaired_ids, views
     arbitration = arbitrate_roles(
         self_id, self_role, live_peers,
         interval_s=interval_s, accepted_master_ids=accepted_master_ids, now=now,
-        skew_ms=skew,
+        skew_ms=skew, monotonic_clock=monotonic_clock, online_map=online_map,
     )
     health.masters = arbitration.masters
     health.slaves = arbitration.slaves
@@ -600,6 +834,9 @@ def evaluate_health(
     server_skew_ms: Optional[float] = None,
     paired_node_ids: Optional[set] = None,
     pairing_enabled: bool = False,
+    monotonic_clock=time.monotonic,
+    online_states: Optional[dict] = None,
+    online_map: Optional[dict] = None,
 ) -> RelayHealth:
     """把心跳、链路状态与信任名单汇总成一份可直接显示的连接状态。
 
@@ -628,15 +865,17 @@ def evaluate_health(
     )
     link_state = str(link.get('state') or '')
 
+    mono_now = float(monotonic_clock())
     scan = _scan_peers(
         peers=peers, self_id=self_id, self_fingerprint=self_fingerprint,
         self_pid=self_pid, self_started_at=self_started_at,
         interval_s=interval_s, now=now, server_skew_ms=server_skew_ms,
-        self_node_id=self_node_id,
+        self_node_id=self_node_id, mono_now=mono_now, online_states=online_states,
     )
     views, unpaired, unpaired_ids = _build_peer_views(
         entries=scan.entries, superseded=scan.superseded, now=now, skew=scan.skew,
         trust=trust, pairing_enabled=pairing_enabled, paired_node_ids=paired_node_ids,
+        mono_now=mono_now, online_states=online_states,
     )
     health.peers = views
     health.selfGhosts = sorted(scan.ghosts)
@@ -647,7 +886,8 @@ def evaluate_health(
         health, peers=peers, ghosts=scan.ghosts, superseded=scan.superseded,
         unpaired_ids=unpaired_ids, views=views, self_id=self_id, self_role=self_role,
         interval_s=interval_s, accepted_master_ids=accepted_master_ids,
-        now=now, skew=scan.skew,
+        now=now, skew=scan.skew, monotonic_clock=monotonic_clock,
+        online_map=online_map,
     )
     return _compose_state(
         health, arbitration, views=views, unpaired=unpaired, enabled=enabled,

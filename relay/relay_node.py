@@ -42,12 +42,15 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 import relay
 from . import relay_carrier
+from . import relay_clock
 from . import relay_file_io
+from . import relay_heartbeat
 from . import relay_journal
 from . import relay_session
 
@@ -118,13 +121,24 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         heartbeat_interval_s: float = relay.DEFAULT_HEARTBEAT_INTERVAL_S,
         poll_interval_s: float = 0.25,
         max_output_bytes: int = MAX_OUTPUT_BYTES,
-        max_workers: int = 2,
+        max_workers: int = 4,
+        discovery_interval_s: Optional[float] = None,
         event_sink: Optional[Callable] = None,
         session_backend: Optional[object] = None,
         local_devices_enabled: bool = True,
         control_journal: bool = True,
         journal_state_dir: str = '',
+        wall_clock=time.time,
+        monotonic_clock=time.monotonic,
+        file_ops=None,
+        clock_sync_mode: str = 'auto',
     ):
+        # 注入时钟与共享目录 IO：默认行为与旧版一致，测试可注入 FakeClock/计数 FileOps。
+        self.wall_clock = wall_clock
+        self.monotonic_clock = monotonic_clock
+        self.file_ops = file_ops or relay_file_io.default_file_ops
+        self.clock_sync_mode = 'legacy' if str(clock_sync_mode or '').lower() == 'legacy' else 'auto'
+        self._clock_legacy = self.clock_sync_mode == 'legacy'
         self.peer_id = relay.check_peer_id(peer_id, '本机标识')
         self.role = relay.normalize_role(role)
         # ``base_root`` 是配置里填的共享目录；``root`` 是**实际数据根**。
@@ -175,8 +189,27 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         self._registry_warned = False
         self.heartbeat_interval_s = min(1.0, max(0.5, float(heartbeat_interval_s)))
         self._heartbeat_sequence = 0
-        self._sequence_observer = relay.HeartbeatSequenceObserver()
-        self._monitor_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='relay-heartbeat-read')
+        self._sequence_observer = relay.HeartbeatSequenceObserver(
+            monotonic_clock=self.monotonic_clock)
+        self._wall_jump_monitor = relay_clock.WallJumpMonitor(
+            self.wall_clock, self.monotonic_clock)
+        self._server_clock = relay_clock.ServerClock(self.monotonic_clock)
+        self._anchor_store = relay_clock.ClockAnchorStore(self.monotonic_clock)
+        self._online_resolver = relay.PeerOnlineResolver(
+            monotonic_clock=self.monotonic_clock,
+            heartbeat_interval_s=self.heartbeat_interval_s,
+        )
+        self._pulse_cache = relay_heartbeat.PulseCache()
+        self._smb_semaphore = threading.Semaphore(relay.ONLINE_SMB_CONCURRENCY)
+        self._state_wakeup = threading.Condition()
+        self._peer_workers = {}
+        self._peer_workers_lock = threading.Lock()
+        self._beat_count = 0
+        self._legacy_peers: dict = {}
+        self._last_snapshot_cleanup_mono = 0.0
+        self.discovery_interval_s = (float(discovery_interval_s) if discovery_interval_s
+                                     else (1.0 if self._clock_legacy else relay.ONLINE_DISCOVERY_INTERVAL_S))
+        self._monitor_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix='relay-heartbeat-read')
         self._monitor_futures = {}
         self.poll_interval_s = max(0.05, float(poll_interval_s))
         self.max_output_bytes = max(1024, int(max_output_bytes))
@@ -184,18 +217,22 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
 
         self.carrier = relay_carrier.create_carrier(carrier_kind, self.peer_id, {'root': self.root})
         # 自己的分区：requests/results/streams 都只碰 ``<槽>/<自己>/``。
-        self.queue = relay.RelayQueue.for_peer(self.channel_root(self.peer_id), self.peer_id)
+        self.queue = relay.RelayQueue.for_peer(
+            self.channel_root(self.peer_id), self.peer_id,
+            file_ops=self.file_ops, wall_clock=self.wall_clock,
+            monotonic_clock=self.monotonic_clock)
         self.control_journal = bool(control_journal)
         self._journal_runtime = None
         self._journal_queues = {}
         self._journal_lock = threading.RLock()
         self._journal_notices = set()
         # 状态跟随本机信任配置；配置在网络盘时改用本机数据目录。
-        state_anchor = (self._default_trust_path() if relay_file_io.is_remote(trust_path or self._default_trust_path())
+        state_anchor = (self._default_trust_path() if self.file_ops.is_remote(trust_path or self._default_trust_path())
                         else trust_path or self._default_trust_path())
         state_base = journal_state_dir or os.path.join(
             os.path.dirname(os.path.abspath(state_anchor)), 'journal-state')
         self._journal_state_path = os.path.join(state_base, self.node_id + '.sqlite3')
+        self._legacy_peers_path = os.path.join(state_base, relay.LEGACY_PEERS_FILENAME)
         self.trust = trust_store if trust_store is not None else relay.TrustStore(
             trust_path or self._default_trust_path())
 
@@ -216,8 +253,11 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         self._stop_flag = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._pool = ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix='relay-exec')
+        # 控制请求专用 2 槽，避免被设备命令/终端请求占满。
+        self._control_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='relay-control')
+        self._request_thread: Optional[threading.Thread] = None
         # 开终端不排在耗时命令、连接探测和窗口调整后面；归档不占响应路径。
-        self._terminal_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='relay-terminal')
+        self._terminal_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='relay-terminal')
         self._archive_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='relay-archive')
         self._archive_futures = set()
         self._archive_lock = threading.Lock()
@@ -241,10 +281,19 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         self._connection_verified_at: dict[str, str] = {}
         self._connection_checks: dict[str, tuple] = {}
         self._connection_check_after: dict[str, float] = {}
+        self._connection_failures: dict[str, int] = {}
+        self._connection_verify_locks: dict[str, threading.Lock] = {}
+        self._connection_last_result: dict[str, tuple] = {}
+        self._clock_force_after: dict[str, float] = {}
+        # 主动断开 / 解除配对的持久墓碑（本地文件，跨重启有效，双键 nodeId/peerId）。
+        _pairing_file = pairing_path or self._default_pairing_path()
+        self.tombstones = relay.TombstoneStore(
+            os.path.join(os.path.dirname(os.path.abspath(_pairing_file)),
+                         relay.TOMBSTONE_FILENAME))
         self._input_locks: dict[tuple, threading.Lock] = {}
         self._tail_locks: dict[tuple, threading.Lock] = {}
         self._health: relay.RelayHealth = relay.RelayHealth(role=self.role, peerId=self.peer_id)
-        self._started_at = relay.now_iso()
+        self._started_at = relay.now_iso(wall_ms=float(self.wall_clock()) * 1000.0)
         self._last_state = ''
 
         # 从机侧的远端终端会话（PTY 后端由应用注入；库本身不 import adb/winpty）。
@@ -252,6 +301,7 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         if session_backend is not None:
             self._sessions = relay_session.SessionManager(
                 self.queue, session_backend, on_event=self._emit,
+                monotonic_clock=self.monotonic_clock,
             )
         # 主控侧的远端会话读取线程：streamId -> RemoteSessionReader
         self._readers: dict[tuple, relay_session.RemoteSessionReader] = {}
@@ -263,12 +313,16 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
     def _journal_queue(self, peer_id, *, sending=False):
         with self._journal_lock:
             if self._journal_runtime is None:
-                self._journal_runtime = relay_journal.Runtime(self._journal_state_path, self.node_id)
+                self._journal_runtime = relay_journal.Runtime(
+                    self._journal_state_path, self.node_id,
+                    file_ops=self.file_ops, monotonic_clock=self.monotonic_clock)
             root = self.channel_root(peer_id)
             key = (root, peer_id, sending)
             if key not in self._journal_queues:
                 self._journal_queues[key] = relay_journal.JournalQueue(
-                    root, peer_id, self._journal_runtime, sending=sending)
+                    root, peer_id, self._journal_runtime, sending=sending,
+                    file_ops=self.file_ops, wall_clock=self.wall_clock,
+                    monotonic_clock=self.monotonic_clock)
             return self._journal_queues[key]
 
     def _default_pairing_path(self) -> str:
@@ -286,7 +340,10 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
 
     def _read_shared_peers(self) -> dict:
         """只发现当前有效根内的对端，其他池的心跳不参与状态或路由。"""
-        peers = relay.read_peers(self.queue.peers_dir)
+        peers = relay_heartbeat.read_peers(
+            self.queue.peers_dir, file_ops=self.file_ops, pulse_cache=self._pulse_cache)
+        now = self.monotonic_clock()
+        states = self._online_resolver.states(mono=now)
         skew = relay.observer_clock_skew_ms(peers, self.peer_id)
         # 同一根内只按**实例键**去重：同一台机器上的多个从机实例本来就是不同
         # 对端（各自共享自己的设备），必须同时保留；只有复制配置导致两个心跳
@@ -294,8 +351,13 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         # 主机名去重，避免升级期间把同机旧标识当成额外从机。
         if self.role == relay.ROLE_MASTER:
             selected = {}
+            def _offline(item):
+                pid, beat = item
+                if int(beat.heartbeatSeq or 0) > 0 and pid in states:
+                    return not states[pid].live
+                return beat.is_stale(self.heartbeat_interval_s, skew_ms=skew, mono_now=now)
             for peer_id, beat in sorted(peers.items(), key=lambda item: (
-                    item[1].is_stale(self.heartbeat_interval_s, skew_ms=skew),
+                    _offline(item),
                     not self.pairing.is_paired(item[1].nodeId), item[1].startedAt, item[0])):
                 if beat.role != relay.ROLE_SLAVE:
                     continue
@@ -310,6 +372,55 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         return {peer_id: self._sequence_observer.observe(beat, channel=self.root)
                 for peer_id, beat in peers.items()}
 
+    # --- 唯一在线裁决入口 ---
+    def _online_states(self) -> dict:
+        now = self.monotonic_clock()
+        states = self._online_resolver.states(mono=now)
+        # 只返回有观测记录的 peer；手动塞入 _peers 的旧测试/旧路径走 legacy 回退。
+        return {peer_id: state for peer_id, state in states.items()
+                if state.last_success_mono is not None or state.state != 'unknown'}
+
+    def _online_map(self) -> dict:
+        now = self.monotonic_clock()
+        resolver_states = self._online_resolver.states(mono=now)
+        skew = relay.observer_clock_skew_ms(self._peers, self.peer_id)
+        result = {}
+        for peer_id, beat in list(self._peers.items()):
+            state = resolver_states.get(peer_id)
+            if int(beat.heartbeatSeq or 0) <= 0:
+                result[peer_id] = not beat.is_stale(
+                    self.heartbeat_interval_s, skew_ms=skew, mono_now=now)
+            elif state is not None and (state.last_success_mono is not None
+                                        or state.state != 'unknown'):
+                result[peer_id] = bool(state.live)
+            else:
+                result[peer_id] = not beat.is_stale(
+                    self.heartbeat_interval_s, skew_ms=skew, mono_now=now)
+        return result
+
+    def peer_online(self, peer_id: str) -> 'relay.OnlineState':
+        peer = str(peer_id or '')
+        now = self.monotonic_clock()
+        beat = self._peers.get(peer)
+        if beat is not None and int(beat.heartbeatSeq or 0) <= 0:
+            skew = relay.observer_clock_skew_ms(self._peers, self.peer_id)
+            live = not beat.is_stale(self.heartbeat_interval_s, skew_ms=skew, mono_now=now)
+            return relay.OnlineState('live' if live else 'stale', live, False, 'legacy-age')
+        state = self._online_resolver.state(peer, mono=now)
+        if (beat is not None and state.state == 'unknown'
+                and state.reason == 'no-observation' and state.last_success_mono is None):
+            skew = relay.observer_clock_skew_ms(self._peers, self.peer_id)
+            live = not beat.is_stale(self.heartbeat_interval_s, skew_ms=skew, mono_now=now)
+            return relay.OnlineState('live' if live else 'stale', live, False, 'legacy-fallback')
+        return state
+
+    def is_peer_online(self, peer_id: str) -> bool:
+        return self.peer_online(peer_id).live
+
+    def _notify_state_wakeup(self) -> None:
+        with self._state_wakeup:
+            self._state_wakeup.notify_all()
+
     # --- 池注册表 ---
     def _refresh_registry(self) -> None:
         """写/刷新本机在池里的注册项，并顺带确定自己的槽位。
@@ -323,12 +434,13 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         误差；下一拍（2 秒后）本机的注册项已在册，偏差量得准了，分配即自我纠正。
         与之相对，把槽位持久化在本地反而会在换机器/克隆虚拟机时撞车。
         """
-        entries = relay.read_registry(self.root)
+        entries = relay.read_registry(self.root, file_ops=self.file_ops)
         mine = entries.get(self.node_id)
         skew = mine.server_skew_ms if mine is not None else 0.0
-        slot = relay.allocate_slot(entries, self_node_id=self.node_id, skew_ms=skew)
+        slot = relay.allocate_slot(entries, self_node_id=self.node_id, skew_ms=skew,
+                                   server_clock=self._server_clock, root=self.root)
         self._slot = slot
-        relay.write_registry_entry(self.root, relay.RegistryEntry(
+        path = relay.write_registry_entry(self.root, relay.RegistryEntry(
             nodeId=self.node_id,
             peerId=self.peer_id,
             role=self.role,
@@ -337,10 +449,11 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
             slot=slot,
             pid=os.getpid(),
             startedAt=self._started_at,
-            lastSeen=relay.now_iso(),
+            lastSeen=relay.now_iso(wall_ms=float(self.wall_clock()) * 1000.0),
             appVersion=APP_VERSION,
             poolId=self.pool_id,
-        ))
+        ), file_ops=self.file_ops)
+        self._note_shared_write(path)
 
     def release_registry(self) -> None:
         """退出时撤掉自己的注册项（谁写谁清）。
@@ -349,9 +462,33 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         复用。删不掉（只读、被占用）不算故障 —— 下一拍租约到期一样会被回收。
         """
         try:
-            os.remove(relay.registry_path(self.root, self.node_id))
+            self.file_ops.unlink(relay.registry_path(self.root, self.node_id))
         except OSError:
             pass
+
+    def _note_shared_write(self, path: str) -> None:
+        """写入共享文件完成后：记单调钟 + uncached stat 取 mtime，喂给 ServerClock。"""
+        mono_at = float(self.monotonic_clock())
+        try:
+            mtime_ms = self.file_ops.stat(path).st_mtime * 1000.0
+        except OSError:
+            self._server_clock.note_failure(self.root)
+            return
+        self._server_clock.note_write(self.root, mtime_ms, mono_at)
+
+    def _on_local_wall_jump(self, jump_ms: float) -> None:
+        """本机墙钟跳变：主控修正 PairClock 并重同步；从机推进 jumpSeq（锚点不受影响）。"""
+        if self.role == relay.ROLE_MASTER:
+            clock = getattr(self, '_session_clock', None)
+            if clock is not None and not self._clock_legacy:
+                clock.note_local_jump(jump_ms)
+                start_probes = getattr(self, '_start_clock_resync', None)
+                if start_probes is not None:
+                    start_probes()
+        else:
+            self._anchor_store.note_local_jump()
+        self._server_clock.note_local_jump()
+        self._emit('relay', f'检测到本机时钟跳变 {jump_ms:+.0f}ms，已按单调时钟继续运行')
 
     def pool_info(self) -> dict:
         """池内全貌快照（供界面展示与排障）。"""
@@ -362,6 +499,8 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
             lease_s=relay.REGISTRY_LEASE_S,
             entries=(self._presence_snapshot[1].get(self.pool_id, {})
                      if self._presence_snapshot is not None else None),
+            file_ops=self.file_ops,
+            server_clock=self._server_clock,
         )
 
     # --- 事件 ---
@@ -374,7 +513,7 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
             'roleLabel': relay.role_label(self.role),
             'kind': kind,
             'text': text,
-            'at': relay.now_iso(),
+            'at': relay.now_iso(wall_ms=float(self.wall_clock()) * 1000.0),
         }
         payload.update(extra)
         try:

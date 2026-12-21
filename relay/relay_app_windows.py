@@ -63,12 +63,12 @@ class ControllerWindowsMixin:
                         if key is not None:
                             self._windows_clients.pop(key, None)
                     else:
-                        item.update(closing=False, nextAttempt=time.time() + relay_app_common.SESSION_REOPEN_BACKOFF_S)
+                        item.update(closing=False, nextAttempt=self.monotonic_clock() + relay_app_common.SESSION_REOPEN_BACKOFF_S)
 
     def _drain_windows_closes(self):
         with self._lock:
             pending = [token for token, item in self._retired_windows.items()
-                       if not item['closing'] and time.time() >= item['nextAttempt']]
+                       if not item['closing'] and self.monotonic_clock() >= item['nextAttempt']]
             for token in pending:
                 self._retired_windows[token]['closing'] = True
         for token in pending:
@@ -112,7 +112,7 @@ class ControllerWindowsMixin:
                 with self._lock:
                     item = self._retired_windows.get(close_token)
                     if item is not None:
-                        item.update(closing=False, nextAttempt=time.time() + relay_app_common.SESSION_REOPEN_BACKOFF_S)
+                        item.update(closing=False, nextAttempt=self.monotonic_clock() + relay_app_common.SESSION_REOPEN_BACKOFF_S)
         if result.status != relay.STATUS_OK:
             raise RuntimeError(result.error or '远程 Windows 操作失败')
         if close_token is not None:
@@ -173,7 +173,7 @@ class ControllerWindowsMixin:
         key = (generation, local, path)
         with self._directory_lock:
             cached = self._directory_cache.get(key)
-            if cached and time.monotonic() - cached[0] < 3.0:
+            if cached and self.monotonic_clock() - cached[0] < 3.0:
                 return dict(cached[1])
             pending = self._directory_pending.get(key)
             owner = pending is None
@@ -191,7 +191,7 @@ class ControllerWindowsMixin:
                 if result.get('success'):
                     if len(self._directory_cache) >= 64:
                         self._directory_cache.pop(next(iter(self._directory_cache)))
-                    self._directory_cache[key] = (time.monotonic(), dict(result))
+                    self._directory_cache[key] = (self.monotonic_clock(), dict(result))
             pending.set_result(dict(result))
             return result
         except Exception as exc:

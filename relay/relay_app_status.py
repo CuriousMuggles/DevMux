@@ -4,6 +4,7 @@
 共享 ``self``：状态缓存（上次签名、事件队列）都由 RelayController.__init__ 建立。
 """
 import os
+import threading
 import time
 
 import relay
@@ -22,7 +23,8 @@ class ControllerStatusMixin:
         item = {
             'kind': str(payload.get('kind') or 'info'),
             'text': str(payload.get('text') or ''),
-            'at': str(payload.get('at') or relay.now_iso()),
+            'at': str(payload.get('at') or relay.now_iso(
+                wall_ms=float(self.wall_clock()) * 1000.0)),
             'roleLabel': str(payload.get('roleLabel') or relay.role_label(self.config.role)),
         }
         with self._lock:
@@ -39,33 +41,92 @@ class ControllerStatusMixin:
 
     # --- 主循环：刷新状态 + 对齐远端会话 ---
 
+    def _dirty_state(self):
+        """测试替身用 __new__ 构造时懒建去抖字段。"""
+        lock = getattr(self, '_dirty_lock', None)
+        if lock is None:
+            lock = self._dirty_lock = threading.Lock()
+            self._dirty_status = False
+            self._dirty_devices = False
+            self._dirty_reconcile = False
+            self._dirty_deadline = None
+        return lock
+
+    def _mark_dirty(self, *, status: bool = False, devices: bool = False,
+                    reconcile: bool = False) -> None:
+        """事件去抖：50ms 内合并为一次状态/设备推送与会话对齐。"""
+        with self._dirty_state():
+            if status:
+                self._dirty_status = True
+            if devices:
+                self._dirty_devices = True
+            if reconcile:
+                self._dirty_reconcile = True
+            if self._dirty_deadline is None:
+                self._dirty_deadline = self.monotonic_clock() + relay_app_common.DIRTY_FLUSH_DELAY_S
+
+    def _flush_dirty(self) -> bool:
+        if getattr(self, '_dirty_lock', None) is None:
+            return False
+        with self._dirty_lock:
+            deadline = self._dirty_deadline
+            if deadline is None or self.monotonic_clock() < deadline:
+                return False
+            status, devices, reconcile = (
+                self._dirty_status, self._dirty_devices, self._dirty_reconcile)
+            self._dirty_status = self._dirty_devices = self._dirty_reconcile = False
+            self._dirty_deadline = None
+        try:
+            if status:
+                self._emit_status()
+            if reconcile:
+                self._reconcile_sessions()
+            if devices:
+                self._emit_devices()
+        except Exception as exc:
+            self._push_event({'kind': 'error', 'text': f'事件合并推送异常：{type(exc).__name__}: {exc}'})
+        return True
+
     def _loop(self, stop_flag=None) -> None:
         stop_flag = stop_flag or self._stop_flag
         next_status = 0.0
         next_session = 0.0
+        next_connection = 0.0
         while not stop_flag.is_set():
-            now = time.time()
+            now = self.monotonic_clock()
             node = self.node
             if node is None:
                 break
             try:
+                # 连接验证按退避（0.15s 起）尽快派发，不再等 1s 状态 tick。
+                if now >= next_connection:
+                    self._refresh_connections()
+                    if stop_flag.is_set():
+                        break
+                    next_connection = self.monotonic_clock() + 0.05
+                self._flush_dirty()
+                now = self.monotonic_clock()
                 if now >= next_status:
                     node.refresh()
                     if stop_flag.is_set():
                         break
-                    self._refresh_connections()
-                    if stop_flag.is_set():
-                        break
                     self._notice_peer_requests()
                     self._emit_status()
-                    next_status = now + relay_app_common.STATUS_POLL_INTERVAL_S
+                    next_status = self.monotonic_clock() + relay_app_common.STATUS_POLL_INTERVAL_S
                 if now >= next_session:
                     self._reconcile_sessions()
                     self._emit_devices()
-                    next_session = now + relay_app_common.SESSION_POLL_INTERVAL_S
+                    next_session = self.monotonic_clock() + relay_app_common.SESSION_POLL_INTERVAL_S
             except Exception as exc:  # 单次异常不能让循环死掉
                 self._push_event({'kind': 'error', 'text': f'中转轮询异常：{type(exc).__name__}: {exc}'})
-            stop_flag.wait(0.2)
+            delay = 0.05
+            lock = getattr(self, '_dirty_lock', None)
+            if lock is not None:
+                with lock:
+                    deadline = self._dirty_deadline
+                if deadline is not None:
+                    delay = max(0.005, min(delay, deadline - self.monotonic_clock()))
+            stop_flag.wait(delay)
 
     def _notice_peer_requests(self) -> None:
         """发现「在线但未确认」的新对端 → 让前端弹首连确认（含主/从身份提示）。"""
@@ -195,6 +256,7 @@ class ControllerStatusMixin:
         return base
 
     def _emit_status(self, *, force: bool = False) -> None:
+        # 通过 status 的 on_status 回调直接推送（用于强制刷新）；批量操作走 server 一次广播。
         if not self.on_status:
             return
         status = self.status()
@@ -226,8 +288,7 @@ class ControllerStatusMixin:
         peer_signature = sorted(
             (view.get('peerId'), view.get('online'), view.get('trusted'),
              view.get('needsConfirmation'), view.get('role'), view.get('deviceCount'),
-             view.get('deploymentId'), view.get('displayLabel'), view.get('startedAt'),
-             int((view.get('ageMs') or 0) // 30000))
+             view.get('deploymentId'), view.get('displayLabel'), view.get('startedAt'))
             for view in (status.get('peers') or []) if isinstance(view, dict)
         )
         session_signature = sorted(
@@ -265,7 +326,7 @@ class ControllerStatusMixin:
             (item.get('nodeId'), item.get('state'), item.get('paired'),
              item.get('deploymentId'), item.get('online'), item.get('host'),
              item.get('connectionState'), item.get('connectionReason'),
-             item.get('heartbeatSeq'), item.get('uptimeSeconds'))
+             item.get('connectionDegraded'))
             for item in (status.get('pairing') or []) if isinstance(item, dict)
         )
         unpaired_signature = sorted(
@@ -277,7 +338,6 @@ class ControllerStatusMixin:
                      + repr(pool_signature) + repr(pairing_signature)
                      + repr(unpaired_signature)
                      + repr(status.get('deployments'))
-                     + repr((status.get('heartbeatSeq'), status.get('uptimeSeconds')))
                      + repr(self_signature))
         with self._lock:
             if not force and signature == self._last_status_sig:

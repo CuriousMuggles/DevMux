@@ -16,6 +16,33 @@ from .relay_app_common import default_session_id
 class ControllerSessionMixin:
     # --- 远端设备与会话 ---
 
+    def _submit_verification(self, peer_id: str, timeout: float = None):
+        """单飞提交一次连接验证（同一 peer 不重复 in-flight），完成后合并推送。"""
+        node = self.node
+        executor = self._connection_executor
+        if node is None or executor is None:
+            return None
+        token = (id(node), peer_id)
+        with self._lock:
+            pending = self._connection_futures.get(token)
+            if pending is not None and not pending.done():
+                return pending
+            if timeout is None:
+                future = executor.submit(node.verify_connection, peer_id)
+            else:
+                future = executor.submit(node.verify_connection, peer_id, timeout)
+            self._connection_futures[token] = future
+
+        def done(_future):
+            # 验证结果影响连接状态/设备/会话：经 50ms 合并窗口统一刷新一次。
+            try:
+                self._mark_dirty(status=True, devices=True, reconcile=True)
+            except Exception:
+                pass
+
+        future.add_done_callback(done)
+        return future
+
     def _refresh_connections(self) -> None:
         node = self.node
         if node is None or self.config.role != relay.ROLE_MASTER or node.health().conflict:
@@ -24,26 +51,39 @@ class ControllerSessionMixin:
             if not (peer.role == relay.ROLE_SLAVE and peer.online and peer.trusted
                     and not peer.needsConfirmation):
                 continue
+            # 主动断开/解除配对写下的墓碑：不得自动重连，等待用户显式确认。
+            tombstoned = getattr(node, '_connection_tombstoned', None)
+            if tombstoned is not None and tombstoned(peer.peerId):
+                continue
+            locks = getattr(node, '_connection_verify_locks', None) or {}
+            lock = locks.get(peer.peerId)
+            if lock is not None and lock.locked():
+                continue
+            now = self.monotonic_clock()
             with node._io_lock:
                 due = node.connection_check_due(peer.peerId)
                 if not due:
                     # 验证绑定已过期（对端重启/换部署，端点与上次验证不一致）：
-                    # 不能按旧节奏（成功档 30s）等下一轮复查，否则设备与会话要
-                    # 消失半分钟才恢复。失败/未验证路径（无标记 + 5s 退避）不在
-                    # 此列，仍保持密集重试节奏。
+                    # 软验证立即重验回 connected，保留配对不要求重确认。
                     verified_endpoint = node._connection_verified.get(peer.peerId, ((), 0.0))[0]
                     if verified_endpoint != node._connection_endpoint(peer.peerId):
                         due = True
+                if not due:
+                    # 钟差估计超过 60s：在线时立即补测，限频 5s（优先于普通退避）。
+                    clock = getattr(node, 'session_clock', None)
+                    estimate = clock.estimate(peer.peerId) if clock is not None else None
+                    age_ms = getattr(estimate, 'age_ms', None)
+                    if age_ms is not None and age_ms > 60000.0:
+                        force_after = getattr(node, '_clock_force_after', None)
+                        if force_after is None:
+                            force_after = node._clock_force_after = {}
+                        last_force = force_after.get(peer.peerId, -1e9)
+                        if now >= last_force:
+                            force_after[peer.peerId] = now + 5.0
+                            due = True
             if not due:
                 continue
-            executor = self._connection_executor
-            if executor is None:
-                continue
-            token = (id(node), peer.peerId)
-            with self._lock:
-                pending = self._connection_futures.get(token)
-                if pending is None or pending.done():
-                    self._connection_futures[token] = executor.submit(node.verify_connection, peer.peerId)
+            self._submit_verification(peer.peerId)
 
     def remote_devices(self) -> list[dict]:
         node = self.node
@@ -70,13 +110,25 @@ class ControllerSessionMixin:
         return not meta.get('needsConfirmation')
 
     def _reconcile_sessions(self) -> None:
-        # 首连确认和后台轮询可能同时触发，避免为同一设备并发开多个 PTY。
-        if not self._reconcile_lock.acquire(blocking=False):
-            return
-        try:
-            self._reconcile_sessions_once()
-        finally:
-            self._reconcile_lock.release()
+        # 首连确认和后台轮询可能同时触发：非阻塞拿锁失败置 dirty，由持锁循环补跑；
+        # 同一轮内多次触发合并成一次对齐，避免为同一设备并发开多个 PTY。
+        with self._reconcile_lock:
+            self._reconcile_pending = True
+            if getattr(self, '_reconcile_running', False):
+                return
+            self._reconcile_running = True
+        while True:
+            with self._reconcile_lock:
+                if not self._reconcile_pending:
+                    self._reconcile_running = False
+                    return
+                self._reconcile_pending = False
+            try:
+                self._reconcile_sessions_once()
+            except Exception:
+                with self._reconcile_lock:
+                    self._reconcile_running = False
+                raise
 
     def _queue_session_close(self, node, key, binding, reason):
         """保留待回收身份；关闭拒绝或超时不能被当作远端资源已释放。"""
@@ -121,14 +173,14 @@ class ControllerSessionMixin:
                     if ok:
                         self._retired_sessions.pop(token, None)
                     else:
-                        item.update(closing=False, nextAttempt=time.time() + relay_app_common.SESSION_REOPEN_BACKOFF_S)
+                        item.update(closing=False, nextAttempt=self.monotonic_clock() + relay_app_common.SESSION_REOPEN_BACKOFF_S)
         return ok
 
     def _drain_session_closes(self):
         with self._lock:
             pending = [token for token, item in self._retired_sessions.items()
                        if not item['closing'] and not item['binding'].get('opening')
-                       and time.time() >= item['nextAttempt']]
+                       and self.monotonic_clock() >= item['nextAttempt']]
             for token in pending:
                 self._retired_sessions[token]['closing'] = True
         for token in pending:
@@ -215,7 +267,7 @@ class ControllerSessionMixin:
                     'endpoint': endpoint,
                 }
                 self._sessions[key] = binding
-            now = time.time()
+            now = self.monotonic_clock()
             if now < float(binding.get('nextAttempt') or 0.0):
                 continue
             binding['streamId'] = binding.get('streamId') or default_session_id()
@@ -233,8 +285,8 @@ class ControllerSessionMixin:
         finally:
             binding['opening'] = False
             if self.node is node:
-                self._emit_devices()
-                self._emit_status()
+                # 完成不直接全量推送：标记 dirty 由事件循环 50ms 合并统一推一次。
+                self._mark_dirty(devices=True, status=True, reconcile=True)
 
     def _open_session(self, remote_key: str, binding: dict, device: dict, expected_node=None) -> None:
         node = expected_node if expected_node is not None else self.node
@@ -258,7 +310,7 @@ class ControllerSessionMixin:
                                   expected_node=node, expected_binding=binding)
 
         try:
-            opened_at = time.monotonic()
+            opened_at = self.monotonic_clock()
             result = node.open_remote_session(
                 binding['peerId'], binding.get('localKey') or '', stream_id,
                 cols=cols, rows=rows, on_output=on_output, on_exit=on_exit,
@@ -286,7 +338,7 @@ class ControllerSessionMixin:
             binding['failures'] = int(binding.get('failures') or 0) + 1
             delay = (relay_app_common.SESSION_RETRY_SLOW_S if binding['failures'] >= relay_app_common.SESSION_MAX_FAILURES
                      else relay_app_common.SESSION_REOPEN_BACKOFF_S * binding['failures'])
-            binding['nextAttempt'] = time.time() + delay
+            binding['nextAttempt'] = self.monotonic_clock() + delay
             repeated = binding.get('lastReason') == reason
             binding['lastReason'] = reason
             if not repeated:
@@ -302,7 +354,7 @@ class ControllerSessionMixin:
         binding['failures'] = 0
         binding['nextAttempt'] = 0.0
         binding['lastReason'] = ''
-        self.log('RELAY', f'终端开启往返 {round((time.monotonic() - opened_at) * 1000)}ms，'
+        self.log('RELAY', f'终端开启往返 {round((self.monotonic_clock() - opened_at) * 1000)}ms，'
                  f'从机准备 {result.extra.get("prepareMs", "未知")}ms：{remote_key}')
         self._push_event({'kind': 'session', 'text': f'远端终端会话已开启：{remote_key}'})
 
@@ -324,7 +376,7 @@ class ControllerSessionMixin:
                 binding['streamId'] = ''
                 switching = reason == '终端控制权切换'
                 binding['switchingControl'] = switching
-                binding['nextAttempt'] = 0.0 if switching else time.time() + relay_app_common.SESSION_REOPEN_BACKOFF_S
+                binding['nextAttempt'] = 0.0 if switching else self.monotonic_clock() + relay_app_common.SESSION_REOPEN_BACKOFF_S
             node = self.node
         if node is not None:
             self._queue_session_close(node, remote_key, old_binding, '会话结束，确认回收旧接入')

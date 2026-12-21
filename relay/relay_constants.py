@@ -53,6 +53,125 @@ FAST_JOURNAL_MAX_BYTES = 2 * 1024 * 1024
 ARCHIVE_EXISTS_RETRIES = 2
 ARCHIVE_EXISTS_RETRY_S = 0.2
 
+# ----------------------------------------------------------------------
+# 时钟同步 v2（PairClock：主控握手 + 履约纪元 + 从机单调锚点）
+# ----------------------------------------------------------------------
+# 心跳能力位（与 manifest 的 BASE_FEATURES/requiredFeatures 完全隔离，禁止并入）。
+CAP_HEARTBEAT_V2 = 'heartbeat-v2'
+CAP_CLOCK_V2 = 'clock-v2'
+CAP_CONN_V2 = 'conn-v2'
+PEER_CAPS: tuple[str, ...] = (CAP_HEARTBEAT_V2, CAP_CLOCK_V2, CAP_CONN_V2)
+
+# 请求时钟字段可容忍的钟差上界：±366 天。
+CLOCK_MAX_OFFSET_MS = 366.0 * 86400.0 * 1000.0
+# 握手样本滑窗：最近 8 个样本 / 120 秒，取 RTT 最小者。
+CLOCK_WINDOW_SAMPLES = 8
+CLOCK_WINDOW_S = 120.0
+# 拒样阈值：rtt > max(3 × window_min_rtt, 200ms)。
+CLOCK_RTT_REJECT_FACTOR = 3.0
+CLOCK_RTT_REJECT_FLOOR_MS = 200.0
+# 老化后补测：age > 60s 且对端在线立即补测，限频 5s。
+CLOCK_REMEASURE_AGE_S = 60.0
+CLOCK_REMEASURE_MIN_INTERVAL_S = 5.0
+# 本机墙钟跳变检测：250ms tick，|J|>0.5s 连续两次判定。
+CLOCK_JUMP_THRESHOLD_MS = 500.0
+CLOCK_JUMP_TICK_S = 0.25
+CLOCK_JUMP_CONFIRM_COUNT = 2
+# 单飞握手/重试限制。
+CLOCK_HANDSHAKE_TIMEOUT_S = 2.0
+CLOCK_RETRY_MAX = 2
+CLOCK_UNSYNCED_MESSAGE = '等待时钟同步后重试'
+CLOCK_SYNC_FAILED_MESSAGE = '时钟同步失败'
+# 从机 probeMap 保留条目数与纪元上限（防御非法值）。
+CLOCK_PROBE_MAP_KEEP = 4
+CLOCK_EPOCH_MAX = 1_000_000_000
+
+# ServerClock（每共享根一份）
+SERVER_CLOCK_MAX_DRIFT_MS = 5000.0
+SERVER_CLOCK_FAIL_INVALID_S = 15.0
+SERVER_CLOCK_RECOVER_OBSERVATIONS = 2
+SERVER_CLOCK_KEEP_ARCHIVES = 5
+SERVER_CLOCK_MAX_ARCHIVE_AGE_MS = 15000.0
+
+# ----------------------------------------------------------------------
+# 在线裁决（PeerOnlineResolver）
+# ----------------------------------------------------------------------
+ONLINE_STALE_MIN_MS = 3000.0
+ONLINE_STALE_MAX_MS = 15000.0
+ONLINE_READ_FAIL_STALE_MS = 15000.0
+ONLINE_READ_TIMEOUT_S = 2.0
+ONLINE_RECENT_GAPS = 5
+ONLINE_PROVISIONAL_MAX_MS = 2500.0
+ONLINE_SMB_CONCURRENCY = 24
+ONLINE_PARSE_POOL_SIZE = 16
+ONLINE_DISCOVERY_INTERVAL_S = 0.5
+ONLINE_DISCOVERY_INTERVAL_LEGACY_S = 1.0
+ONLINE_MONITOR_INTERVAL_S = 0.25
+ONLINE_WRITE_CLEANUP_INTERVAL_S = 30.0
+ONLINE_STABLE_WRITE_EVERY_BEATS = 2
+LEGACY_QUIET_WINDOW_S = 120.0
+LEGACY_PEER_FORGET_S = 3600.0
+LEGACY_PEERS_FILENAME = 'legacyPeers.json'
+
+# ----------------------------------------------------------------------
+# 拒绝结构化：reasonCode / retryable
+# ----------------------------------------------------------------------
+REASON_PEER_NOT_READY = 'peer-not-ready'
+REASON_CONNECTION_GENERATION_MISMATCH = 'connection-generation-mismatch'
+REASON_PAIRING_REVOKED = 'pairing-revoked'
+REASON_IDENTITY_MISMATCH = 'identity-mismatch'
+REASON_ROUTE_CONFLICT = 'route-conflict'
+REASON_ROLE_CONFLICT = 'role-conflict'
+REASON_ROLE_REVOKED = 'role-revoked'
+REASON_CONNECTION_SUPERSEDED = 'connection-superseded'
+REASON_CLOCK_UNSYNCED = 'clock-unsynced'
+REASON_CLOCK_SYNC_FAILED = 'clock-sync-failed'
+REASON_UNAUTHORIZED = 'unauthorized'
+REASON_DISCONNECTED_BY_USER = 'disconnected-by-user'
+TOMBSTONE_FILENAME = 'relay-tombstones.json'
+REASON_IDENTITY_CHANGED = 'identity-changed'
+
+REASON_RETRYABLE = {
+    REASON_PEER_NOT_READY: True,
+    REASON_CONNECTION_GENERATION_MISMATCH: True,
+    REASON_PAIRING_REVOKED: False,
+    REASON_IDENTITY_MISMATCH: False,
+    REASON_ROUTE_CONFLICT: True,
+    REASON_ROLE_CONFLICT: True,
+    REASON_ROLE_REVOKED: False,
+    REASON_CONNECTION_SUPERSEDED: False,
+    REASON_CLOCK_UNSYNCED: True,
+    REASON_CLOCK_SYNC_FAILED: True,
+    REASON_UNAUTHORIZED: False,
+    REASON_DISCONNECTED_BY_USER: False,
+    REASON_IDENTITY_CHANGED: False,
+}
+
+# 终止态精确集合：清理 verified / 不再自动恢复。
+TERMINAL_REASON_CODES = frozenset((
+    REASON_DISCONNECTED_BY_USER,
+    REASON_IDENTITY_CHANGED,
+    REASON_ROLE_REVOKED,
+    REASON_CONNECTION_SUPERSEDED,
+    REASON_PAIRING_REVOKED,
+))
+
+# 验证/会话退避与并发池（阶段 3 使用，常量前置）。
+VERIFY_TIMEOUT_S = 4.0
+VERIFY_BACKOFF_S = (0.15, 0.3, 0.6, 1.2, 2.5, 5.0)
+VERIFY_REFRESH_INTERVAL_S = 30.0
+VERIFY_JITTER_MAX_S = 0.3
+SESSION_BACKOFF_S = (0.2, 0.4, 0.8, 1.6, 3.2, 5.0)
+SESSION_BACKOFF_LONG_S = 60.0
+SESSION_BACKOFF_LONG_AFTER = 6
+SESSION_EMPTY_READ_BACKOFF_S = (0.03, 0.1, 0.25, 0.25)
+CONNECTION_POOL_SIZE = 16
+SESSION_POOL_SIZE = 16
+TERMINAL_POOL_SIZE = 8
+GENERAL_POOL_SIZE = 4
+CONTROL_SLOTS = 2
+READ_POOL_SIZE = 16
+
 # 共享目录里的槽名（子目录）。载体层把它们映射到具体链路。
 SLOT_PEERS = 'peers'
 SLOT_REQUESTS = 'requests'

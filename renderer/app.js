@@ -6,6 +6,7 @@ import { initCommandPalette } from './command-palette.js';
 import {
   closeRelayConfigDialog,
   closeRelayConfirmDialog,
+  enqueueRelayPeerRequest,
   initRelay,
   isRemoteDevice,
   loadRelayConfig,
@@ -186,7 +187,8 @@ function handleWSMessage(msg) {
     }
 
     case 'relay-peer-request':
-      // 发现只更新提示，由主控在连接列表选择后确认，不抢占当前操作。
+      // 发现只更新提示；新请求入队不覆盖正在显示的确认框。
+      enqueueRelayPeerRequest(msg);
       updateRelayStatusUi();
       break;
   }

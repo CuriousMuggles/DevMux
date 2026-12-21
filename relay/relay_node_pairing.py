@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 import uuid
 from typing import Optional
@@ -81,6 +82,9 @@ class NodePairingMixin:
             pairing_enabled=bool(self.pairing_required),
             paired_node_ids=(self.paired_node_ids() if self.pairing_required else None),
             self_node_id=self.node_id,
+            monotonic_clock=self.monotonic_clock,
+            online_states=self._online_states(),
+            online_map=self._online_map(),
         )
         if self.passive_slave and health.state in (relay.STATE_WAITING_PEER, relay.STATE_PENDING_CONFIRM):
             health.hint = '本机已就绪，等待主控选择并确认连接；从机无需选择对端'
@@ -120,16 +124,113 @@ class NodePairingMixin:
 
     def _mark_connection_verified(self, peer_id: str) -> None:
         with self._io_lock:
-            self._connection_verified[peer_id] = (self._connection_endpoint(peer_id), time.monotonic())
-            self._connection_verified_at[peer_id] = relay.now_iso()
+            self._connection_verified[peer_id] = (self._connection_endpoint(peer_id), self.monotonic_clock())
+            self._connection_verified_at[peer_id] = self._now_iso()
+            degraded = getattr(self, '_connection_degraded', None)
+            if degraded is not None:
+                degraded.discard(peer_id)
+
+    def _connection_degraded_set(self) -> set:
+        degraded = getattr(self, '_connection_degraded', None)
+        if degraded is None:
+            degraded = self._connection_degraded = set()
+        return degraded
 
     def _connection_peer_online(self, peer_id: str) -> bool:
-        return any(view.peerId == peer_id and view.online and view.role != self.role
-                   for view in self._health.peers)
+        beat = self._peers.get(peer_id)
+        if beat is None or beat.role == self.role:
+            return False
+        return bool(self.peer_online(peer_id).live)
+
+    def _connection_tombstoned(self, peer_id: str, node_id: str = '') -> bool:
+        store = getattr(self, 'tombstones', None)
+        if store is None:
+            return False
+        nid = node_id or self._node_id_for(peer_id)
+        return store.has(node_id=nid, peer_id=peer_id)
+
+    def _note_connection_event(self, peer_id: str) -> None:
+        """确认/上线/clockUnsynced 事件触发一次性快重试（重置退避）。"""
+        peer_id = str(peer_id or '')
+        if not peer_id:
+            return
+        self._connection_check_after[peer_id] = 0.0
+        self._connection_failures.pop(peer_id, None)
+
+    def _connection_verify_lock(self, peer_id: str) -> threading.Lock:
+        with self._io_lock:
+            lock = self._connection_verify_locks.get(peer_id)
+            if lock is None:
+                lock = self._connection_verify_locks[peer_id] = threading.Lock()
+            return lock
+
+    def _clear_connection_state(self, peer_id: str, *, node_id: str = '') -> None:
+        """终止连接状态：清 verified/degraded/退避，只剩连接记录本身。"""
+        keys = {str(peer_id or ''), str(node_id or '')} - {''}
+        with self._io_lock:
+            for key in keys:
+                self._connection_verified.pop(key, None)
+                self._connection_verified_at.pop(key, None)
+                self._connection_checks.pop(key, None)
+                self._connection_check_after.pop(key, None)
+                self._connection_failures.pop(key, None)
+                self._connection_last_result.pop(key, None)
+                self._connection_degraded_set().discard(key)
+                self._clock_force_after.pop(key, None)
+            self._health = self._compute_health()
+
+    def _handle_peer_identity_changed(self, peer_id: str, beat) -> None:
+        """身份（nodeId/指纹/角色）变化：终止已验证状态，要求重新确认。"""
+        node_id = str(getattr(beat, 'nodeId', '') or '')
+        endpoint = (self.channel_root(peer_id), node_id, str(getattr(beat, 'startedAt', '') or ''))
+        with self._io_lock:
+            self._connection_verified.pop(peer_id, None)
+            self._connection_verified_at.pop(peer_id, None)
+            self._connection_degraded_set().discard(peer_id)
+            self._connection_failures.pop(peer_id, None)
+            self._connection_last_result.pop(peer_id, None)
+            self.session_clock.forget(peer_id)
+            self._connection_checks[peer_id] = (
+                endpoint, relay.STATUS_ERROR, '对端身份已变化，需要重新确认连接',
+                relay.REASON_IDENTITY_CHANGED)
+            self._connection_check_after[peer_id] = (
+                self.monotonic_clock() + relay.VERIFY_BACKOFF_S[-1])
+
+    def disconnect_peer(self, peer_id: str = '', node_id: str = '') -> dict:
+        """主动断开（保留配对与信任）：写持久墓碑，清 verified，阻止自动重连。"""
+        peer_id = str(peer_id or '')
+        node_id = str(node_id or '') or self._node_id_for(peer_id)
+        if not peer_id:
+            record = self.pairing.get(node_id) if node_id else None
+            peer_id = record.peerId if record else ''
+        if not peer_id and not node_id:
+            return {'success': False, 'message': '缺少要断开的实例'}
+        store = getattr(self, 'tombstones', None)
+        if store is not None:
+            store.add(node_id=node_id, peer_id=peer_id)
+        self._clear_connection_state(peer_id, node_id=node_id)
+        if self._sessions is not None:
+            try:
+                self._sessions.stop_all()
+            except Exception:
+                pass
+        if self.role == relay.ROLE_MASTER and peer_id and not self._stop_flag.is_set():
+            def notify():
+                try:
+                    self.submit(peer_id, relay.KIND_CLOSE_CONNECTION,
+                                payload={'keepPairing': True, 'nodeId': node_id},
+                                timeout=relay.CLOCK_HANDSHAKE_TIMEOUT_S)
+                except Exception:
+                    pass
+            threading.Thread(target=notify, name=f'relay-disconnect-{peer_id}', daemon=True).start()
+        self._emit('info', f'已主动断开对端 {peer_id or node_id}（保留配对，不会自动重连）')
+        return {'success': True, 'message': '已断开连接（保留配对）', 'nodeId': node_id, 'peerId': peer_id}
 
     def connection_ready(self, peer_id: str) -> bool:
         """在线、主控确认后连接验证仍新鲜；不依赖设备数量或 PTY。"""
         if self._pairing_blocks(peer_id) or not self._connection_peer_online(peer_id) or self._health.conflict:
+            return False
+        if self._connection_tombstoned(peer_id):
             return False
         if not self.trust.check(peer_id, self._peer_fingerprint(peer_id))[0]:
             return False
@@ -138,10 +239,47 @@ class NodePairingMixin:
         return bool(endpoint and endpoint == self._connection_endpoint(peer_id))
 
     def connection_check_due(self, peer_id: str) -> bool:
-        return time.monotonic() >= self._connection_check_after.get(peer_id, 0.0)
+        return self.monotonic_clock() >= self._connection_check_after.get(peer_id, 0.0)
+
+    def _start_clock_resync(self) -> None:
+        """本机跳变后立即对已连接对端补做握手（忽略普通退避，5s 内合并一次）。
+
+        不清 verified、不断会话，也不要求重新确认；成功后由 verify_connection
+        提交 probeEpoch 并清除 resyncPending。
+        """
+        if getattr(self, '_clock_resync_running', False):
+            return
+        mono = self.monotonic_clock()
+        last = getattr(self, '_clock_resync_last', float('-inf'))
+        if mono - last < 5.0:
+            return
+        peers = [peer_id for peer_id in list(getattr(self, '_connection_verified', {}))
+                 if not self._pairing_blocks(peer_id) and not self._connection_tombstoned(peer_id)]
+        if not peers:
+            return
+        self._clock_resync_last = mono
+        self._clock_resync_running = True
+
+        def run():
+            try:
+                for peer_id in peers:
+                    if self._stop_flag.is_set():
+                        break
+                    if self._pairing_blocks(peer_id) or self._connection_tombstoned(peer_id):
+                        continue
+                    self._note_connection_event(peer_id)
+                    self.verify_connection(peer_id, timeout=relay.CLOCK_HANDSHAKE_TIMEOUT_S)
+            except Exception:
+                pass
+            finally:
+                self._clock_resync_running = False
+
+        threading.Thread(target=run, name='relay-clock-resync', daemon=True).start()
 
     def _observe_handshake(self, peer_id: str, result: relay.Result,
-                           t1: float, t4: float, t1_mono: float, t4_mono: float) -> None:
+                           t1: float, t4: float, t1_mono: float, t4_mono: float,
+                           *, probe_epoch: Optional[int] = None,
+                           jump_counter: Optional[int] = None) -> None:
         """把一次验证往返变成一个钟差样本。
 
         ``t1``/``t4`` 是本端写请求与读到回执的墙钟；``t2``/``t3`` 取自回执
@@ -153,55 +291,106 @@ class NodePairingMixin:
         t3 = relay._epoch_ms(result.finishedAt) / 1000.0
         if t2 <= 0 or t3 <= 0 or t4 <= t1 or t4_mono < t1_mono:
             return
+        if (jump_counter is not None
+                and jump_counter != self._wall_jump_monitor.jump_counter):
+            # 握手期间本机墙钟发生跳变：该样本四时间戳跨跳变，丢弃并立即重测。
+            return
         offset_ms, rtt_ms = relay_session_clock.handshake_offset_ms(t1, t2, t3, t4)
         if rtt_ms > 60000.0:
             # 回执隔了很久才被读到，这种样本的单向延迟占比太高，不如不要。
             return
-        self.session_clock.observe_handshake(peer_id, offset_ms, rtt_ms=rtt_ms)
+        self.session_clock.observe_handshake(
+            peer_id, offset_ms, rtt_ms=rtt_ms,
+            sample_mono=t4_mono, probe_epoch=probe_epoch,
+        )
 
-    def verify_connection(self, peer_id: str) -> relay.Result:
+    def verify_connection(self, peer_id: str, timeout: Optional[float] = None) -> relay.Result:
         """独立于设备的准入往返验证，由从机 _authorize 作最后裁决。
 
         这次往返同时充当対时握手：本端在写请求前后取 T1/T4，回执里带回
         T2（对端读到请求）与 T3（对端完成），四时间戳配对就能算出两端钟差与
         往返耗时（见 ``relay_session_clock.handshake_offset_ms``）。不需要额外
         协议：旧主控读到 ``recvAt`` 只会忽略，旧从机不带该字段时退回 mtime 推导。
+
+        单飞：同一 peer 同时只允许一个 in-flight 验证；并发调用者等待并复用结果。
+        单次超时 4s；失败按 0.15/0.3/0.6/1.2/2.5/5.0s 退避至封顶；成功复查 30s
+        + 0~300ms 错峰。
         """
-        endpoint = self._connection_endpoint(peer_id)
-        record = self.pairing.get(self._node_id_for(peer_id))
-        generation = record.connectionId if record else ''
-        t1_mono, t1_wall = time.monotonic(), time.time()
-        result = self.submit(peer_id, relay.KIND_CHECK_CONNECTION, timeout=10.0)
-        self._observe_handshake(peer_id, result, t1_wall, time.time(),
-                                t1_mono, time.monotonic())
-        if result.ok and result.extra.get('nodeId') != self._node_id_for(peer_id):
-            result = relay.Result(reqId=result.reqId, status=relay.STATUS_ERROR,
-                                  error='连接验证的对端实例不一致，请重新发现对端')
-        with self._io_lock:
-            current = self.pairing.get(self._node_id_for(peer_id))
-            if (self._stop_flag.is_set() or endpoint != self._connection_endpoint(peer_id)
-                    or generation != (current.connectionId if current else '')):
-                # 旧实例、旧确认代次的回执不能清掉当前连接，也不能推迟新的验证。
-                return result
-            self._connection_checks[peer_id] = (endpoint, result.status, result.error or '')
-            if result.ok and endpoint == self._connection_endpoint(peer_id):
-                # 验证成功：连接已可用，退避到 OK 间隔再复查，避免每次成功验证
-                # 都产生一对请求/回执文件（写放大）。失败/未验证路径保持密集重试。
-                self._mark_connection_verified(peer_id)
-                self._connection_check_after[peer_id] = time.monotonic() + CONNECTION_VERIFY_OK_INTERVAL_S
-            else:
-                self._connection_check_after[peer_id] = time.monotonic() + CONNECTION_VERIFY_RETRY_INTERVAL_S
-                if not result.ok and not result.extra.get('localTimeout'):
-                    self._connection_verified.pop(peer_id, None)
-                    self._connection_verified_at.pop(peer_id, None)
-        return result
+        if timeout is None:
+            timeout = relay.VERIFY_TIMEOUT_S
+        lock = self._connection_verify_lock(peer_id)
+        waited_from = self.monotonic_clock()
+        if not lock.acquire(timeout=max(0.05, min(1.0, float(timeout)))):
+            return relay.Result(
+                reqId='', status=relay.STATUS_ERROR, error='连接验证正在进行，稍后重试',
+                extra={'localTimeout': True, 'retryable': True,
+                       'reasonCode': relay.REASON_PEER_NOT_READY, 'verifyBusy': True},
+            )
+        try:
+            endpoint = self._connection_endpoint(peer_id)
+            with self._io_lock:
+                previous = self._connection_last_result.get(peer_id)
+            if (previous is not None and previous[0] >= waited_from
+                    and previous[1] == endpoint and endpoint):
+                return previous[2]
+            record = self.pairing.get(self._node_id_for(peer_id))
+            generation = record.connectionId if record else ''
+            probe_epoch = None
+            if self.role == relay.ROLE_MASTER and not self._clock_legacy:
+                probe_epoch = self.session_clock.start_probe(peer_id)
+            jump_counter = self._wall_jump_monitor.jump_counter
+            t1_mono, t1_wall = self.monotonic_clock(), float(self.wall_clock())
+            result = self.submit(peer_id, relay.KIND_CHECK_CONNECTION, timeout=timeout)
+            self._observe_handshake(peer_id, result, t1_wall, float(self.wall_clock()),
+                                    t1_mono, self.monotonic_clock(),
+                                    probe_epoch=probe_epoch, jump_counter=jump_counter)
+            if result.ok and result.extra.get('nodeId') != self._node_id_for(peer_id):
+                result = relay.Result(reqId=result.reqId, status=relay.STATUS_ERROR,
+                                      error='连接验证的对端实例不一致，请重新发现对端')
+            with self._io_lock:
+                self._connection_last_result[peer_id] = (
+                    self.monotonic_clock(), endpoint, result)
+                current = self.pairing.get(self._node_id_for(peer_id))
+                if (self._stop_flag.is_set() or endpoint != self._connection_endpoint(peer_id)
+                        or generation != (current.connectionId if current else '')):
+                    # 旧实例、旧确认代次的回执不能清掉当前连接，也不能推迟新的验证。
+                    return result
+                reason_code = str((result.extra or {}).get('reasonCode') or '')
+                self._connection_checks[peer_id] = (endpoint, result.status, result.error or '', reason_code)
+                now = self.monotonic_clock()
+                if result.ok and endpoint == self._connection_endpoint(peer_id):
+                    # 验证成功：连接已可用，退避到 OK 间隔（带错峰）再复查。
+                    self._mark_connection_verified(peer_id)
+                    self._connection_failures.pop(peer_id, None)
+                    jitter = (sum(ord(ch) for ch in str(peer_id)) % 301) / 1000.0
+                    self._connection_check_after[peer_id] = (
+                        now + relay.VERIFY_REFRESH_INTERVAL_S + jitter)
+                else:
+                    failures = self._connection_failures.get(peer_id, 0) + 1
+                    self._connection_failures[peer_id] = failures
+                    steps = relay.VERIFY_BACKOFF_S
+                    delay = steps[min(failures - 1, len(steps) - 1)]
+                    # 仅终止态拒绝清理 verified；瞬时失败（含 role-conflict/timeout）
+                    # 保留 verified 并标记 degraded，等自动重试恢复。
+                    if reason_code in relay.TERMINAL_REASON_CODES:
+                        self._connection_verified.pop(peer_id, None)
+                        self._connection_verified_at.pop(peer_id, None)
+                        self._connection_degraded_set().discard(peer_id)
+                        self._connection_failures.pop(peer_id, None)
+                        delay = steps[-1]
+                    else:
+                        self._connection_degraded_set().add(peer_id)
+                    self._connection_check_after[peer_id] = now + delay
+            return result
+        finally:
+            lock.release()
 
     def connection_info(self, peer_id: str, node_id: str = '') -> dict:
         """每个实例只有一个可展示的连接结论；确认、在线、验证与设备数分开。"""
         beat = self._peers.get(peer_id)
         same_instance = bool(beat and (not node_id or beat.nodeId == node_id))
         skew = relay.observer_clock_skew_ms(self._peers, self.peer_id)
-        online = bool(same_instance and not beat.is_stale(self.heartbeat_interval_s, skew_ms=skew))
+        online = bool(same_instance and self.peer_online(peer_id).live)
         actual_node = node_id or (beat.nodeId if beat else '')
         local_confirmed = bool(actual_node and self.pairing.is_paired(actual_node)
                                and same_instance and self.trust.check(peer_id, beat.fingerprint)[0])
@@ -209,6 +398,7 @@ class NodePairingMixin:
         common = {
             'online': online,
             'localConfirmed': local_confirmed,
+            'connectionDegraded': peer_id in self._connection_degraded_set(),
             # 三级状态分开暴露：能看见（心跳在推进）/ 能执行（握手回执通）/
             # 时间已同步（钟差测出来了）。混成一个布尔，正是「界面说已连接、
             # 实际命令全废」的根源。
@@ -219,7 +409,8 @@ class NodePairingMixin:
             'clockMeasuredAgeMs': clock_info.get('clockMeasuredAgeMs'),
             'clockSource': clock_info.get('clockSource'),
             'clockNote': clock_info.get('clockNote'),
-            'lastHeartbeatAgeMs': (max(0.0, beat.age_ms(skew_ms=skew)) if same_instance else None),
+            'lastHeartbeatAgeMs': (max(0.0, beat.age_ms(skew_ms=skew, mono_now=self.monotonic_clock()))
+                                   if same_instance else None),
             'deviceCount': len(beat.devices) if same_instance else 0,
             'verifiedAt': '',
             'heartbeatSeq': beat.heartbeatSeq if same_instance else 0,
@@ -237,6 +428,9 @@ class NodePairingMixin:
         if self._health.conflict or beat.role == self.role:
             return result('role-mismatch', '双方角色相同或主控角色冲突',
                           '让操作设备的一端为主控、连接设备的一端为从机', 'role-mismatch')
+        if self._connection_tombstoned(peer_id, actual_node):
+            return result('disconnected', '已主动断开，配对关系保留；不会自动重连',
+                          '需要重新连接时点击「连接所选」或「确认连接」', relay.REASON_DISCONNECTED_BY_USER)
         if not local_confirmed:
             if self.passive_slave:
                 return result('waiting-master', '本机已就绪，等待主控选择并确认连接',
@@ -255,15 +449,22 @@ class NodePairingMixin:
                 direction = '本机偏快' if skew < 0 else '本机偏慢'
                 note = (f'；两端时钟相差 {abs(skew) / 1000:.0f} 秒（{direction}），'
                         f'已自动折算，建议两端对时')
-            return result('connected', '连接已验证，通讯可用' + note,
+            degraded_note = '（连接偶发失败，正在自动重试恢复）' if common.get('connectionDegraded') else ''
+            return result('connected', '连接已验证，通讯可用' + note + degraded_note,
                           '在主控端管理设备' if self.role == relay.ROLE_MASTER else '保持本机运行，设备操作在主控端完成',
                           'verified')
-        check = self._connection_checks.get(peer_id, ((), '', ''))
+        check = self._connection_checks.get(peer_id, ((), '', '', ''))
         if check[0] == self._connection_endpoint(peer_id) and check[2]:
             reason = check[2]
-            if check[1] == relay.STATUS_REJECTED and ('未配对' in reason or '未确认' in reason or '已解除' in reason):
+            reject_code = check[3] if len(check) > 3 else ''
+            if reject_code in (relay.REASON_PAIRING_REVOKED, relay.REASON_IDENTITY_MISMATCH,
+                               relay.REASON_CONNECTION_SUPERSEDED,
+                               relay.REASON_IDENTITY_CHANGED):
                 return result('waiting-peer-confirmation', reason,
                               '在主控端重新确认连接；旧版从机需升级后才能自动接受', 'peer-not-confirmed')
+            if reject_code == relay.REASON_ROLE_CONFLICT:
+                return result('role-mismatch', reason,
+                              '解除冲突的主控连接后重试', 'role-conflict')
             return result('check-failed', reason,
                           '检查对端状态和共享目录后等待自动重试', 'verification-failed')
         return result('checking', '等待主控连接验证' if self.passive_slave else '主控已确认，正在验证连接',
@@ -318,6 +519,9 @@ class NodePairingMixin:
                 self.extension_tools.close_owner(node_id)
             self._connection_verified.pop(str(peer_id), None)
             self._connection_verified_at.pop(str(peer_id), None)
+            self._connection_degraded_set().discard(str(peer_id))
+            self._connection_failures.pop(str(peer_id), None)
+            self._connection_last_result.pop(str(peer_id), None)
             # 解除连接后钟差要重测：新会话的两端实例、晶振基准都可能变了。
             self.session_clock.forget(str(peer_id))
             # 撤销即失效：复查节奏一起作废，重新确认后无需等旧成功节奏。
@@ -359,6 +563,9 @@ class NodePairingMixin:
             connection_id = f'{self._connection_scope}.{uuid.uuid4().hex}'
         record = self.pairing.confirm(node_id, peer_id=resolved, fingerprint=fingerprint, host=host,
                                       connection_id=connection_id)
+        store = getattr(self, 'tombstones', None)
+        if store is not None:
+            store.clear(node_id=node_id, peer_id=resolved)
         self._connection_verified.pop(resolved, None)
         self._connection_verified_at.pop(resolved, None)
         # 新确认代次必须立即重验：弹掉标记的同时把复查节奏作废，否则要等
@@ -366,6 +573,9 @@ class NodePairingMixin:
         if resolved:
             self._connection_check_after[resolved] = 0.0
             self._connection_checks.pop(resolved, None)
+            self._connection_failures.pop(resolved, None)
+            self._connection_degraded_set().discard(resolved)
+            self._connection_last_result.pop(resolved, None)
         if resolved:
             self.trust.confirm(
                 resolved,
@@ -379,14 +589,21 @@ class NodePairingMixin:
         return record.view()
 
     def unpair_peer(self, node_id: str) -> bool:
-        """解除配对（单方面立即生效）。同时撤掉信任，保持两侧对称。"""
+        """解除配对（单方面立即生效）。同时撤掉信任、写持久墓碑，保持两侧对称。"""
         node_id = str(node_id or '')
         record = self.pairing.get(node_id)
+        peer_id = record.peerId if record is not None else ''
         done = self.pairing.revoke(node_id)
-        if record is not None and record.peerId:
-            self.trust.revoke(record.peerId)
-            self._connection_verified.pop(record.peerId, None)
-            self._connection_verified_at.pop(record.peerId, None)
+        if peer_id:
+            self.trust.revoke(peer_id)
+        if node_id and node_id != peer_id:
+            self.trust.revoke(node_id)
+        store = getattr(self, 'tombstones', None)
+        if store is not None and (node_id or peer_id):
+            store.add(node_id=node_id, peer_id=peer_id)
+        self._clear_connection_state(peer_id, node_id=node_id)
+        if peer_id:
+            self.session_clock.forget(peer_id)
         if done:
             # 终端输入走追加流，不经过请求授权；撤销从机上的配对时也必须关闭已开会话。
             if self._sessions is not None:
@@ -441,15 +658,16 @@ class NodePairingMixin:
                 }
         # 池内/总线上发现但没有记录的实例：列出来才有「可配对的目标」可点。
         # 同一实例改过路由名时，旧心跳不能覆盖仍在线的新身份。
+        # 每轮预计算一次在线结论与连接信息，避免同一 peer 反复 is_stale/验证状态重算。
+        online_map = self._online_map()
         beats = sorted(self._peers.values(), key=lambda beat: (
-            not beat.is_stale(self.heartbeat_interval_s, skew_ms=skew),
-            beat.fileMtimeMs, beat.heartbeatAt))
+            not online_map.get(beat.peerId, False), beat.fileMtimeMs, beat.heartbeatAt))
         for beat in beats:
             if (not beat.nodeId or beat.nodeId == self.node_id
                     or beat.peerId in ignored_peers or beat.nodeId in ignored_nodes):
                 continue
-            if (beat.is_stale(self.heartbeat_interval_s, skew_ms=skew)
-                    and not self.pairing.get(beat.nodeId)):
+            peer_is_online = bool(online_map.get(beat.peerId, False))
+            if not peer_is_online and not self.pairing.get(beat.nodeId):
                 continue
             view = self.pairing.get(beat.nodeId) or relay.PairRecord(
                 nodeId=beat.nodeId, peerId=beat.peerId,
@@ -460,7 +678,7 @@ class NodePairingMixin:
                 'fingerprint': beat.fingerprint,
                 'deploymentId': self._peer_deployments.get(beat.peerId, self.pool_id),
                 'role': beat.role, 'roleLabel': beat.roleLabel,
-                'online': not beat.is_stale(self.heartbeat_interval_s, skew_ms=skew),
+                'online': peer_is_online,
                 'discovered': True,
             }
         for item in self._health.unpairedPeers:
@@ -474,8 +692,14 @@ class NodePairingMixin:
             known[node_id] = {
                 **view.view(), 'discovered': True, 'legacy': bool(item.get('legacy')),
             }
-        records = [{**known[node_id], **self.connection_info(known[node_id].get('peerId', ''), node_id)}
-                   for node_id in sorted(known)]
+        connection_cache: dict = {}
+        records = []
+        for node_id in sorted(known):
+            peer_key = known[node_id].get('peerId', '')
+            cache_key = (peer_key, node_id)
+            if cache_key not in connection_cache:
+                connection_cache[cache_key] = self.connection_info(peer_key, node_id)
+            records.append({**known[node_id], **connection_cache[cache_key]})
         if self.role != relay.ROLE_MASTER:
             return records
         return sorted(records, key=lambda item: (
@@ -490,10 +714,10 @@ class NodePairingMixin:
 
     def wait_for_peers(self, timeout: float = 10.0, count: int = 1) -> bool:
         """等至少 ``count`` 个对端出现在线，用于演示/自动化编排。"""
-        deadline = time.time() + max(0.2, timeout)
-        while time.time() < deadline:
+        deadline = self.monotonic_clock() + max(0.2, timeout)
+        while self.monotonic_clock() < deadline:
+            self._observe_peer_map(self._read_shared_peers(), root=self.root)
             with self._io_lock:
-                self._peers = self._read_shared_peers()
                 self._health = self._compute_health()
             if len([view for view in self._health.peers if view.online]) >= count:
                 return True

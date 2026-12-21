@@ -25,12 +25,12 @@ def _plain(path, directory=False):
             and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)))
 
 
-def has_archived_result(archive_dir, req_id):
+def has_archived_result(archive_dir, req_id, *, file_ops=None, monotonic_clock=time.monotonic):
     """压缩后及重启后仍识别已消费回执，避免追加通知重放。"""
     root = Path(os.path.abspath(archive_dir))
     with _LOCK:
         cached = _CACHE.get(str(root))
-        if cached and time.monotonic() - cached[0] < 2:
+        if cached and monotonic_clock() - cached[0] < 2:
             return req_id in cached[1]
     # 目录和压缩包读取不持缓存锁，避免与后台合并互相阻塞。
     result_ids = set()
@@ -67,5 +67,5 @@ def has_archived_result(archive_dir, req_id):
     with _LOCK:
         if len(_CACHE) >= 64:
             _CACHE.clear()
-        _CACHE[str(root)] = (time.monotonic(), result_ids)
+        _CACHE[str(root)] = (monotonic_clock(), result_ids)
     return req_id in result_ids

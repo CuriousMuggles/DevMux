@@ -1,6 +1,20 @@
-"""Windows 共享目录读取：绕过 SMB 陈旧数据缓存，保留本地文件普通读取。"""
+"""Windows 共享目录读取：绕过 SMB 陈旧数据缓存，保留本地文件普通读取。
+
+所有共享目录 IO 统一经 :class:`FileOps` 收口，测试可注入计数/故障/延迟实现；
+默认实现 ``default_file_ops`` 语义与模块级函数一致。
+"""
 from __future__ import annotations
+import json
 import os
+import time as _time
+import uuid
+
+from .relay_constants import (
+    FAST_JOURNAL_MAX_BYTES,
+    REPLACE_ATTEMPTS,
+    REPLACE_BACKOFF_S,
+    _TMP_MARKER,
+)
 
 
 def is_remote(path: str) -> bool:
@@ -119,3 +133,92 @@ def _read_uncached(path: str, offset: int = 0, limit: int | None = None) -> byte
         if buffer:
             api.VirtualFree(buffer, 0, 0x8000)
         api.CloseHandle(handle)
+
+
+def _replace_with_retry(src: str, dst: str) -> None:
+    last_error: BaseException | None = None
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:  # 共享冲突：短暂退避后重试
+            last_error = exc
+            _time.sleep(REPLACE_BACKOFF_S * (attempt + 1))
+    if last_error is not None:
+        raise last_error
+
+
+class FileOps:
+    """共享目录 IO 的统一入口。
+
+    默认实现直接走本模块的既有语义（网络文件无缓存读/stat、本地文件普通读）。
+    测试可注入子类做计数、故障与延迟；所有生产路径必须经此接口，禁止绕过。
+    """
+
+    def stat(self, path: str):
+        return stat(path)
+
+    def exists(self, path: str) -> bool:
+        try:
+            self.stat(path)
+            return True
+        except OSError:
+            return False
+
+    def is_remote(self, path: str) -> bool:
+        return is_remote(path)
+
+    def read_bytes(self, path: str, offset: int = 0, limit: int | None = None) -> bytes:
+        return read_bytes(path, offset, limit)
+
+    def append_bytes(self, path: str, data: bytes) -> int:
+        with open(path, 'ab') as handle:
+            return handle.write(data)
+
+    def write_atomic(self, path: str, data: bytes, *, fsync: bool = False) -> None:
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        tmp = f'{path}{_TMP_MARKER}{uuid.uuid4().hex[:8]}'
+        try:
+            with open(tmp, 'wb') as handle:
+                handle.write(data)
+                handle.flush()
+                if fsync:
+                    os.fsync(handle.fileno())
+            _replace_with_retry(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+    def write_bytes(self, path: str, data: bytes) -> int:
+        with open(path, 'wb') as handle:
+            return handle.write(data)
+
+    def replace(self, src: str, dst: str) -> None:
+        _replace_with_retry(src, dst)
+
+    def unlink(self, path: str, *, missing_ok: bool = False) -> None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+
+    def scandir(self, path: str):
+        return os.scandir(path)
+
+    def open_append(self, path: str):
+        return open(path, 'ab')
+
+    def read_json(self, path: str):
+        try:
+            data = json.loads(self.read_bytes(path).decode('utf-8'))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+
+default_file_ops = FileOps()

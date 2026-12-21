@@ -1557,6 +1557,42 @@ class ManagerServer(AdbServiceMixin):
             self._broadcast_async({'type': 'relay-status', **status})
             self._broadcast_devices()
 
+        elif typ == 'relay-confirm-peers':
+            raw_ids = msg.get('nodeIds')
+            node_ids = [str(item) for item in raw_ids if str(item or '').strip()] if isinstance(raw_ids, list) else []
+            accept = bool(msg.get('accept', True))
+            results = await self._run_blocking(self.relay.confirm_peers, node_ids, accept)
+            # 批量结束统一清对应 pending 请求，并且只广播一次 status。
+            for key in node_ids:
+                self._remember_relay_request(key, None)
+            for item in (results or {}).values():
+                if isinstance(item, dict):
+                    self._remember_relay_request(str(item.get('nodeId') or ''), None)
+                    self._remember_relay_request(str(item.get('peerId') or ''), None)
+            ok = bool(results) and all(
+                bool(item.get('success')) for item in (results or {}).values() if isinstance(item, dict))
+            await self._send(ws, {
+                'type': 'exec-result', 'id': msg.get('id'), 'success': ok,
+                'output': f'已完成 {len(results or {})} 项',
+                'results': results or {},
+            })
+            status = await self._run_blocking(self.relay.status)
+            self._broadcast_async({'type': 'relay-status', **status})
+
+        elif typ == 'relay-disconnect-peers':
+            raw_ids = msg.get('nodeIds')
+            node_ids = [str(item) for item in raw_ids if str(item or '').strip()] if isinstance(raw_ids, list) else []
+            results = await self._run_blocking(self.relay.disconnect_peers, node_ids)
+            ok = bool(results) and all(
+                bool(item.get('success')) for item in (results or {}).values() if isinstance(item, dict))
+            await self._send(ws, {
+                'type': 'exec-result', 'id': msg.get('id'), 'success': ok,
+                'output': f'已断开 {sum(1 for item in (results or {}).values() if isinstance(item, dict) and item.get("success"))} 项',
+                'results': results or {},
+            })
+            status = await self._run_blocking(self.relay.status)
+            self._broadcast_async({'type': 'relay-status', **status})
+
         elif typ == 'relay-revoke-peer':
             peer_id = msg.get('peerId', '')
             ok, reason = await self._run_blocking(self.relay.revoke_peer, peer_id)

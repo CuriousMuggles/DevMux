@@ -2777,3 +2777,11 @@ textarea:focus:not(:focus-visible) { outline: none; }
   font: var(--fs-md)/1.5 var(--font-mono);
 }
 .broadcast-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+
+/* 阶段 3：多从机配对列表（复选框 + 断连/解配双动作 + 批量连接） */
+.relay-pair-list { display:flex; flex-direction:column; gap:4px; margin:6px 0; max-height:180px; overflow:auto; }
+.relay-pair-list[hidden] { display:none; }
+.relay-pair-item { display:flex; align-items:center; gap:8px; padding:4px 6px; border:1px solid var(--border, #333); border-radius:4px; }
+.relay-pair-item-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.relay-pair-item-actions { display:flex; gap:4px; flex-shrink:0; }
+.relay-batch-actions { gap:8px; }

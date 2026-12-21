@@ -85,10 +85,12 @@ class RemotePtySession:
         cols: int = 120,
         rows: int = 40,
         on_event: Optional[Callable] = None,
+        monotonic_clock=time.monotonic,
     ):
         if not valid_session_id(stream_id):
             raise ValueError(f'会话标识非法：{stream_id!r}')
         self.queue = queue
+        self._mono = monotonic_clock
         self.stream_id = stream_id
         self.device = dict(device or {})
         self.backend = backend
@@ -291,6 +293,11 @@ class RemotePtySession:
             except Exception:  # 清理路径绝不抛出
                 pass
         self._write_meta(status, reason=reason)
+        # 关闭追加句柄，避免归档搬走文件时句柄仍占用。
+        try:
+            self.queue.stream(self.stream_id).close_writers()
+        except Exception:
+            pass
         self._emit('session', f'远端会话已结束：{self.stream_id}（{reason}）')
         timer = threading.Timer(ARCHIVE_DELAY_S, self._archive_streams)
         timer.daemon = True
@@ -322,15 +329,19 @@ class RemotePtySession:
     def _input_pump(self) -> None:
         channel = self.queue.stream(self.stream_id)
         tail = channel.input_tail(0)
-        active_until = 0.0
+        empty_step = 0
+        next_stat = 0.0
+        delays = (INPUT_POLL_INTERVAL_S, 0.1, 0.25)
         while not self._stop_flag.is_set():
+            allow_stat = self._mono() >= next_stat
             try:
-                data = tail.read_new(OUTPUT_READ_LIMIT)
+                data = tail.read_new(OUTPUT_READ_LIMIT, stat_check=allow_stat)
             except Exception as exc:
                 self._emit('error', f'读取会话输入失败：{type(exc).__name__}: {exc}')
                 break
+            if not data and allow_stat:
+                next_stat = self._mono() + 1.0
             if data:
-                active_until = time.monotonic() + 0.5
                 with self._lock:
                     handle = self._handle if self._alive else None
                 if handle is not None:
@@ -339,7 +350,11 @@ class RemotePtySession:
                             self.bytes_in += len(data)
                     except Exception as exc:
                         self._emit('error', f'写入设备终端失败：{type(exc).__name__}: {exc}')
-            self._stop_flag.wait(0.01 if time.monotonic() < active_until else INPUT_POLL_INTERVAL_S)
+                empty_step = 0
+                continue
+            delay = delays[min(empty_step, len(delays) - 1)]
+            empty_step += 1
+            self._stop_flag.wait(delay)
 
     def _emit(self, kind: str, text: str) -> None:
         if not self.on_event:
@@ -354,10 +369,12 @@ class SessionManager:
     """从机侧接入表：后端负责复用本地PTY或创建独立会话。"""
 
     def __init__(self, queue: 'relay.RelayQueue', backend: SessionBackend,
-                 *, on_event: Optional[Callable] = None):
+                 *, on_event: Optional[Callable] = None,
+                 monotonic_clock=time.monotonic):
         self.queue = queue
         self.backend = backend
         self.on_event = on_event
+        self._mono = monotonic_clock
         self._sessions: dict[str, RemotePtySession] = {}
         self._lock = threading.RLock()
         self._open_locks = {}
@@ -403,6 +420,7 @@ class SessionManager:
             session = RemotePtySession(
                 self.queue, stream_id, device, self.backend,
                 cols=cols, rows=rows, on_event=self.on_event,
+                monotonic_clock=self._mono,
             )
             ok, reason = session.start()
             if not ok:
@@ -505,6 +523,8 @@ class RemoteSessionReader:
         on_exit: Callable[[str], None],
         poll_interval_s: float = 0.03,
         on_event: Optional[Callable] = None,
+        monotonic_clock=time.monotonic,
+        file_ops=None,
     ):
         self.peer_id = str(peer_id)
         self.stream_id = str(stream_id)
@@ -514,6 +534,8 @@ class RemoteSessionReader:
         self.on_exit = on_exit
         self.poll_interval_s = max(0.01, float(poll_interval_s))
         self.on_event = on_event
+        self._mono = monotonic_clock
+        self._ops = file_ops
 
         self.bytes_read = 0
         self.offset = 0
@@ -523,6 +545,10 @@ class RemoteSessionReader:
         self._stop_flag = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._exited = False
+        # 空读退避：30→100→250ms 上限；有数据回到 30ms。空读 stat 限频 1s。
+        self._empty_step = 0
+        self._next_stat_mono = 0.0
+        self.empty_delays = (0.03, 0.1, 0.25)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -532,10 +558,14 @@ class RemoteSessionReader:
         )
         self._thread.start()
 
+    def wants_stat(self) -> bool:
+        """本轮空读是否允许做 stat 检查回卷（限频 1s）。"""
+        return self._mono() >= self._next_stat_mono
+
     def _loop(self) -> None:
         next_meta = 0.0
-        active_until = 0.0
         while not self._stop_flag.is_set():
+            allow_stat = self.wants_stat()
             try:
                 data, offset, rebuilt = self._read_stream()
             except Exception as exc:
@@ -543,6 +573,8 @@ class RemoteSessionReader:
                 if not self._stop_flag.is_set():
                     self._finish('远端会话输出读取失败，重新建立终端接入')
                 return
+            if not data and allow_stat:
+                self._next_stat_mono = self._mono() + 1.0
             if rebuilt and self.offset:
                 self.rebuilds += 1
                 self._emit('session', f'远端会话 {self.stream_id} 的输出被重建，游标从 0 重读')
@@ -554,29 +586,33 @@ class RemoteSessionReader:
                     self.on_output(data)
                 except Exception:
                     pass
-            now = time.monotonic()
+            now = self._mono()
             if now >= next_meta:
                 # 生命周期状态不必每个回显包都读，避免 SMB 元数据 IO 挤占字符流。
                 meta = self._safe_meta()
                 if meta is not None and meta.get('status') == 'missing':
                     if self._missing_meta_since is None:
-                        self._missing_meta_since = time.monotonic()
-                    elif time.monotonic() - self._missing_meta_since >= 3.0:
+                        self._missing_meta_since = self._mono()
+                    elif self._mono() - self._missing_meta_since >= 3.0:
                         self._finish('远端会话文件已丢失，重新建立终端接入')
                         return
                 elif meta is not None:
                     self._missing_meta_since = None
+                    if self.last_meta and meta != self.last_meta and self.offset:
+                        # EOF 后 meta 变化：疑似文件被重建，下一轮立即 stat 确认。
+                        self._next_stat_mono = 0.0
                     self.last_meta = meta
                 else:
                     self._missing_meta_since = None
-                next_meta = time.monotonic() + 0.5
+                next_meta = self._mono() + 0.5
                 if meta is not None and str(meta.get('status')) not in ('', META_STATUS_RUNNING, 'missing'):
                     self._finish(self._exit_reason(meta))
                     return
             if data:
-                active_until = time.monotonic() + 0.5
+                self._empty_step = 0
                 continue  # 已有数据立即继续排空，不逐块额外等待。
-            delay = min(self.poll_interval_s, 0.01) if time.monotonic() < active_until else self.poll_interval_s
+            delay = self.empty_delays[min(self._empty_step, len(self.empty_delays) - 1)]
+            self._empty_step += 1
             self._stop_flag.wait(delay)
 
     def _safe_meta(self) -> Optional[dict]:

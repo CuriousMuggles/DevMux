@@ -131,12 +131,121 @@ class NodeRequestsMixin:
         """会话级时钟估计（按对端各一份）。懒建，避免改动 ``RelayNode.__init__``。"""
         clock = getattr(self, '_session_clock', None)
         if clock is None:
-            clock = self._session_clock = relay_session_clock.SessionClock()
+            clock = self._session_clock = relay_session_clock.SessionClock(
+                wall_clock=self.wall_clock,
+                monotonic_clock=self.monotonic_clock,
+                legacy=getattr(self, '_clock_legacy', False),
+            )
         return clock
+
+    def _now_iso(self) -> str:
+        """展示/请求时间戳统一经注入墙钟生成。"""
+        return relay.now_iso(wall_ms=float(self.wall_clock()) * 1000.0)
 
     def _expiry_exempt(self, request) -> bool:
         """建链/撤链的探针请求不判时效（见 ``CLOCK_EXEMPT_KINDS``）。"""
         return request.kind in relay.CLOCK_EXEMPT_KINDS
+
+    # --- 时钟 v2：来源预检 + 探针映射 + 单调锚点 ---
+    def _clock_endpoint_key(self, peer_id: str):
+        """主控端点代次键 ``(nodeId, pid, startedAt)``；缺失返回 None。"""
+        beat = self._peers.get(str(peer_id or ''))
+        if beat is None or not beat.nodeId:
+            return None
+        return (beat.nodeId, int(beat.pid or 0), str(beat.startedAt or ''))
+
+    def _clock_source_precheck(self, request) -> bool:
+        """廉价来源预检：只读判定，不产生配对/信任副作用，不泄露时钟状态。
+
+        不通过时不返回 ``clockUnsynced``，交由正常 ``_authorize`` 拒绝路径处理。
+        """
+        peer = str(request.peer or '')
+        if not peer or not relay.valid_peer_id(peer) or peer == self.peer_id:
+            return False
+        if self._stop_flag.is_set():
+            return False
+        beat = self._peers.get(peer)
+        if beat is None:
+            return False
+        if peer in self._route_conflicts:
+            return False
+        if not self.trust.check(peer, self._peer_fingerprint(peer))[0]:
+            return False
+        if self.role == relay.ROLE_SLAVE or self.passive_slave:
+            arbitration = relay.arbitrate_roles(
+                self.peer_id, self.role, self._admissible_peers(),
+                interval_s=self.heartbeat_interval_s,
+                accepted_master_ids=self.accepted_master_ids(),
+                skew_ms=relay.observer_clock_skew_ms(self._peers, self.peer_id),
+                monotonic_clock=self.monotonic_clock,
+            )
+            if arbitration.conflict:
+                return False
+            if arbitration.master and peer != arbitration.master:
+                return False
+        payload = request.payload or {}
+        record = self.pairing.get(self._node_id_for(peer))
+        if record is not None:
+            if not record.is_paired and payload.get('connectionId') == record.connectionId:
+                return False
+            if record.is_paired and payload.get('connectionId'):
+                if record.connectionId and payload.get('connectionId') != record.connectionId:
+                    return False
+            if payload.get('sourceNodeId') and beat.nodeId and payload.get('sourceNodeId') != beat.nodeId:
+                return False
+        return True
+
+    def _record_clock_probe(self, request) -> None:
+        """处理握手探针时记录 ``probeMap[probeEpoch] = jumpSeq``。
+
+        仅用于锚点准入校验；探针本身不判时效、不建锚点。
+        """
+        if request.kind != relay.KIND_CHECK_CONNECTION or not request.has_clock_fields:
+            return
+        if getattr(self, '_clock_legacy', False):
+            return
+        endpoint = self._clock_endpoint_key(request.peer)
+        if endpoint is None:
+            return
+        self._anchor_store.record_probe(endpoint, request.clockEpoch)
+
+    def _clock_anchor_admit(self, request) -> bool:
+        """按 v2 语义建立/校验发送方单调锚点；返回是否可据此判时效。"""
+        endpoint = self._clock_endpoint_key(request.peer)
+        if endpoint is None:
+            return False
+        return self._anchor_store.observe_request(
+            endpoint,
+            request.clockEpoch,
+            request.clockOffsetMs,
+            clock_synced=request.clockSynced is True,
+            local_wall_ms=float(self.wall_clock()) * 1000.0,
+            mono_now=self.monotonic_clock(),
+        )
+
+    def _clock_anchor_expired(self, request) -> bool:
+        deadline = relay._epoch_ms(request.expiresAt)
+        if deadline <= 0:
+            return True
+        expired = self._anchor_store.expired(deadline, self.monotonic_clock())
+        return True if expired is None else expired
+
+    def _write_clock_unsynced(self, request, path: str) -> None:
+        self._write_result(
+            relay.Result(
+                reqId=request.reqId,
+                status=relay.STATUS_ERROR,
+                error=relay.CLOCK_UNSYNCED_MESSAGE,
+                agentId=self.peer_id,
+                finishedAt=self._now_iso(),
+                extra={
+                    'clockUnsynced': True,
+                    'reasonCode': relay.REASON_CLOCK_UNSYNCED,
+                    'retryable': True,
+                },
+            ),
+            path,
+        )
 
     def _request_clock_offset_ms(self, request) -> float:
         """本条请求的来源时钟相对本机的偏差（毫秒，对端 − 本机）。
@@ -180,7 +289,7 @@ class NodeRequestsMixin:
             stamps = self._recv_stamps = {}
         if len(stamps) > 512:
             stamps.clear()
-        stamps[request.reqId] = relay.now_iso()
+        stamps[request.reqId] = self._now_iso()
 
     # --- 从机：请求处理 ---
     def _process_requests(self) -> None:
@@ -201,38 +310,63 @@ class NodeRequestsMixin:
             if self.queue.has_result(request.reqId):
                 self.queue.archive_file(path)
                 continue
-            offset = self._request_clock_offset_ms(request)
             self._stamp_received(request)
-            if not self._expiry_exempt(request) and request.is_expired(offset_ms=offset):
-                # 过期即作废（fail-closed）：防止从机离线期间堆积的命令在恢复后
-                # 批量执行 —— 比如一条早已过时的 reboot。
-                self._write_result(
-                    relay.Result(
-                        reqId=request.reqId, status=relay.STATUS_EXPIRED,
-                        # 折算后仍过期时把钟差说出来，否则用户只能看到无法行动的"已过期"。
-                        error='请求已过期，未执行' + (f'（两端时钟相差 {abs(offset) / 1000:.0f} 秒，请对时）'
-                                                 if abs(offset) >= 5000 else ''),
-                        agentId=self.peer_id,
-                        finishedAt=relay.now_iso(),
-                    ),
-                    path,
-                )
-                self._emit('reject', f'丢弃过期请求 {request.reqId}（{request.kind}）')
-                continue
+            offset = 0.0
+            if self._clock_legacy or not request.has_clock_fields:
+                # legacy 路径：偏移量推算 + 旧过期判定。
+                offset = self._request_clock_offset_ms(request)
+                if not self._expiry_exempt(request) and request.is_expired(offset_ms=offset):
+                    self._write_expired(request, path, offset)
+                    continue
+            else:
+                self._record_clock_probe(request)
+                if not self._expiry_exempt(request):
+                    precheck = self._clock_source_precheck(request)
+                    if precheck:
+                        if not self._clock_anchor_admit(request):
+                            # 钟差未知/失效：不 claim、不执行，归档原请求，等主控重握手重试。
+                            self._write_clock_unsynced(request, path)
+                            self._emit('reject', f'等待时钟同步后重试 {request.reqId}（{request.kind}）')
+                            continue
+                        if self._clock_anchor_expired(request):
+                            self._write_expired(request, path, 0.0)
+                            continue
+                    # 预检不通过：不返回 clockUnsynced，交由 _authorize 走既有拒绝路径。
             if isinstance(self.queue, relay_journal.JournalQueue) and not self.queue.claim_request(path, request):
                 continue
             self._inflight.add(request.reqId)
-            executor = self._terminal_pool if request.kind in (relay.KIND_OPEN_SESSION, relay.KIND_WINDOWS, relay.KIND_EXTENSION_TOOL) else self._pool
+            if request.kind in (relay.KIND_CHECK_CONNECTION, relay.KIND_CLOSE_CONNECTION):
+                executor = self._control_pool
+            elif request.kind in (relay.KIND_OPEN_SESSION, relay.KIND_WINDOWS, relay.KIND_EXTENSION_TOOL):
+                executor = self._terminal_pool
+            else:
+                executor = self._pool
             executor.submit(self._serve_request, path, request)
+
+    def _write_expired(self, request, path: str, offset_ms: float) -> None:
+        self._write_result(
+            relay.Result(
+                reqId=request.reqId, status=relay.STATUS_EXPIRED,
+                # 折算后仍过期时把钟差说出来，否则用户只能看到无法行动的"已过期"。
+                error='请求已过期，未执行' + (f'（两端时钟相差 {abs(offset_ms) / 1000:.0f} 秒，请对时）'
+                                         if abs(offset_ms) >= 5000 else ''),
+                agentId=self.peer_id,
+                finishedAt=self._now_iso(),
+            ),
+            path,
+        )
+        self._emit('reject', f'丢弃过期请求 {request.reqId}（{request.kind}）')
 
     def _serve_request(self, path: str, request: relay.Request) -> None:
         try:
-            reason = self._authorize(request)
+            code, reason = self._authorize_detail(request)
             if reason:
+                extra = {'reasonCode': code,
+                         'retryable': bool(relay.REASON_RETRYABLE.get(code, False))}
                 self._write_result(
                     relay.Result(
                         reqId=request.reqId, status=relay.STATUS_REJECTED, error=reason,
-                        agentId=self.peer_id, finishedAt=relay.now_iso(),
+                        agentId=self.peer_id, finishedAt=self._now_iso(), extra=extra,
                     ),
                     path,
                 )
@@ -242,12 +376,28 @@ class NodeRequestsMixin:
                 self._mark_connection_verified(request.peer)
                 self._write_result(relay.Result(
                     reqId=request.reqId, status=relay.STATUS_OK, agentId=self.peer_id,
-                    extra={'nodeId': self.node_id}, finishedAt=relay.now_iso()), path)
+                    extra={'nodeId': self.node_id}, finishedAt=self._now_iso()), path)
             elif request.kind == relay.KIND_CLOSE_CONNECTION:
-                self.unpair_peer(self._node_id_for(request.peer))
+                payload = request.payload or {}
+                if payload.get('keepPairing'):
+                    # 主动断开（保留配对）：停会话/窗口/扩展并清 verified，保留配对记录。
+                    master_node = self._node_id_for(request.peer)
+                    if self._sessions is not None:
+                        self._sessions.stop_all()
+                    if self.windows_service is not None:
+                        self.windows_service.close_sessions(master_node)
+                    if self.extension_tools is not None:
+                        self.extension_tools.close_owner(master_node)
+                    with self._io_lock:
+                        self._connection_verified.pop(request.peer, None)
+                        self._connection_verified_at.pop(request.peer, None)
+                        self._connection_checks.pop(request.peer, None)
+                        self._health = self._compute_health()
+                else:
+                    self.unpair_peer(self._node_id_for(request.peer))
                 self._write_result(relay.Result(
                     reqId=request.reqId, status=relay.STATUS_OK, agentId=self.peer_id,
-                    finishedAt=relay.now_iso()), path)
+                    finishedAt=self._now_iso()), path)
             elif request.kind == relay_transfer.KIND_TRANSFER:
                 self._serve_transfer(path, request)
             elif request.kind == relay_transfer.KIND_CLEANUP:
@@ -291,7 +441,7 @@ class NodeRequestsMixin:
                     relay.Result(
                         reqId=request.reqId, status=relay.STATUS_REJECTED,
                         error=f'本版本未实现该请求类型：{request.kind}', agentId=self.peer_id,
-                        finishedAt=relay.now_iso(),
+                        finishedAt=self._now_iso(),
                     ),
                     path,
                 )
@@ -300,7 +450,7 @@ class NodeRequestsMixin:
                 relay.Result(
                     reqId=request.reqId, status=relay.STATUS_ERROR,
                     error=f'从机处理异常：{type(exc).__name__}: {exc}', agentId=self.peer_id,
-                    finishedAt=relay.now_iso(),
+                    finishedAt=self._now_iso(),
                 ),
                 path,
             )
@@ -338,8 +488,13 @@ class NodeRequestsMixin:
         """控制请求与持续流共用执行端准入；流不延长原请求TTL。"""
         payload = request.payload or {}
         reason=self._authorize(request);source=self._node_id_for(request.peer);record=self.pairing.get(source)
-        if (reason or (check_expiry and not self._expiry_exempt(request)
+        if not self._clock_legacy and request.has_clock_fields:
+            expired = (check_expiry and not self._expiry_exempt(request)
+                       and self._clock_anchor_expired(request))
+        else:
+            expired = (check_expiry and not self._expiry_exempt(request)
                        and request.is_expired(offset_ms=self._request_clock_offset_ms(request)))
+        if (reason or expired
                 or self.role!=relay.ROLE_SLAVE or not record or not record.is_paired
                 or payload.get('sourceNodeId')!=source or payload.get('targetNodeId')!=self.node_id
                 or not record.connectionId or payload.get('connectionId')!=record.connectionId):
@@ -365,7 +520,7 @@ class NodeRequestsMixin:
                     self._serial_streams[identifier]=SlaveSerialStream(self,request,opened)
             opened.update(serialStreamProtocol=1,serialWritePacingProtocol=1,streamId='serial-'+identifier)
         self._write_result(relay.Result(reqId=request.reqId, status=relay.STATUS_OK,
-            agentId=self.peer_id, finishedAt=relay.now_iso(), extra={'data': data}), path)
+            agentId=self.peer_id, finishedAt=self._now_iso(), extra={'data': data}), path)
 
     def _serve_windows(self, path, request):
         payload = request.payload or {}
@@ -393,7 +548,7 @@ class NodeRequestsMixin:
         if action == 'capabilities':
             data['allowed'] = self.allow_windows
         self._write_result(relay.Result(reqId=request.reqId, status=relay.STATUS_OK,
-            agentId=self.peer_id, finishedAt=relay.now_iso(), extra={'data': data}), path)
+            agentId=self.peer_id, finishedAt=self._now_iso(), extra={'data': data}), path)
 
     def _serve_windows_transfer(self, path, request):
         """复用已验证包协议，目标是电脑暂存目录，不执行 ADB。"""
@@ -426,78 +581,114 @@ class NodeRequestsMixin:
                 paths = [self.windows_service.file_path(value) for value in relative_paths]
                 extra = {'package': relay_transfer.publish_upload(paths, directory / 'download.zip')}
         self._write_result(relay.Result(reqId=request.reqId, status=relay.STATUS_OK, exitCode=0,
-            stdout='电脑文件传输完成', extra=extra, agentId=self.peer_id, finishedAt=relay.now_iso()), path)
+            stdout='电脑文件传输完成', extra=extra, agentId=self.peer_id, finishedAt=self._now_iso()), path)
 
     def _authorize(self, request: relay.Request) -> str:
         """从机侧准入：返回拒绝原因，空字符串表示放行。"""
+        _code, reason = self._authorize_detail(request)
+        return reason
+
+    def _authorize_detail(self, request: relay.Request) -> tuple[str, str]:
+        """返回 ``(reasonCode, message)``；放行时两者均为空串。
+
+        逻辑分类只使用 reasonCode，中文 message 仅用于展示。
+        """
         if self._stop_flag.is_set():
-            return '中转节点已停止，拒绝执行排队请求'
+            return relay.REASON_UNAUTHORIZED, '中转节点已停止，拒绝执行排队请求'
         if not request.peer:
-            return '请求缺少来源标识'
+            return relay.REASON_UNAUTHORIZED, '请求缺少来源标识'
         if not relay.valid_peer_id(request.peer):
-            return f'来源标识非法：{request.peer!r}'
+            return relay.REASON_UNAUTHORIZED, f'来源标识非法：{request.peer!r}'
         if request.peer == self.peer_id:
-            return '拒绝来源标识与本机相同的请求'
+            return relay.REASON_UNAUTHORIZED, '拒绝来源标识与本机相同的请求'
         if self.passive_slave:
-            reason = self._accept_master_connection(request)
+            code, reason = self._accept_master_detail(request)
             if reason:
-                return reason
+                return code, reason
         # 准入门槛排在仲裁之前：未配对的实例连对端都还不是，让它进仲裁等于让未授权
         # 的实例投票（它的角色字段还可能是「主控」，会被认成当前主控）。
         block = self._pairing_blocks(request.peer)
         if block:
-            return block
+            record = self.pairing.get(self._node_id_for(request.peer))
+            code = relay.REASON_PAIRING_REVOKED if (
+                record is not None and not record.is_paired) else relay.REASON_UNAUTHORIZED
+            return code, block
         arbitration = relay.arbitrate_roles(
             self.peer_id, self.role, self._admissible_peers(),
             interval_s=self.heartbeat_interval_s,
             accepted_master_ids=self.accepted_master_ids(),
             skew_ms=relay.observer_clock_skew_ms(self._peers, self.peer_id),
+            monotonic_clock=self.monotonic_clock,
         )
         if arbitration.conflict:
-            return f'{arbitration.reason}；已暂停透传'
+            return relay.REASON_ROLE_CONFLICT, f'{arbitration.reason}；已暂停透传'
         if arbitration.master and request.peer != arbitration.master:
-            return f'来源 {request.peer} 不是当前主控端（当前主控：{arbitration.master}）'
+            return (relay.REASON_UNAUTHORIZED,
+                    f'来源 {request.peer} 不是当前主控端（当前主控：{arbitration.master}）')
         trusted, reason = self.trust.check(request.peer, self._peer_fingerprint(request.peer))
         if not trusted:
-            return f'主控端 {request.peer} 未确认：{reason}'
-        return ''
+            return relay.REASON_UNAUTHORIZED, f'主控端 {request.peer} 未确认：{reason}'
+        return '', ''
 
     def _accept_master_connection(self, request: relay.Request) -> str:
         """主控确认后，只有无设备操作的验证请求能够建立从机准入记录。"""
+        _code, reason = self._accept_master_detail(request)
+        return reason
+
+    def _accept_master_detail(self, request: relay.Request) -> tuple[str, str]:
+        result = self._evaluate_master_accept(request)
+        if result is None:
+            # beat 缺失/过期：锁外轻量读一次本对端心跳再判，避免主控刚确认时被误拒。
+            try:
+                self._refresh_peer_on_demand(request.peer)
+            except Exception:
+                pass
+            result = self._evaluate_master_accept(request, refreshed=True)
+        return result
+
+    def _evaluate_master_accept(self, request: relay.Request, *, refreshed: bool = False):
         with self._io_lock:
             beat = self._peers.get(request.peer)
             skew = relay.observer_clock_skew_ms(self._peers, self.peer_id)
             if (beat is None or beat.role != relay.ROLE_MASTER or not beat.nodeId
                     or not beat.fingerprint or beat.is_stale(self.heartbeat_interval_s, skew_ms=skew)):
-                return '尚未发现在线且身份完整的主控，请等待主控重新验证'
+                if not refreshed:
+                    return None
+                return (relay.REASON_PEER_NOT_READY, '尚未发现在线且身份完整的主控，请等待主控重新验证')
             if request.peer in self._route_conflicts:
-                return '主控路由标识重复，不能建立连接'
+                return relay.REASON_ROUTE_CONFLICT, '主控路由标识重复，不能建立连接'
             payload = request.payload or {}
             connection_id = str(payload.get('connectionId') or '')
             if (payload.get('sourceNodeId') != beat.nodeId
                     or payload.get('targetNodeId') != self.node_id or not connection_id):
-                return '连接实例或确认代次不匹配，请在主控端重新确认；旧版主控需升级'
+                return (relay.REASON_CONNECTION_GENERATION_MISMATCH,
+                        '连接实例或确认代次不匹配，请在主控端重新确认；旧版主控需升级')
             source_scope = beat.connectionScope
             if self._connection_scope and (not re.fullmatch(r'[0-9a-f]{16}', source_scope)
                     or not connection_id.startswith(source_scope + '.')):
-                return '连接代次属于其他共享池，拒绝旧链接；请在当前池重新确认连接'
+                return (relay.REASON_CONNECTION_GENERATION_MISMATCH,
+                        '连接代次属于其他共享池，拒绝旧链接；请在当前池重新确认连接')
             record = self.pairing.get(beat.nodeId)
             if record and connection_id in record.retiredConnectionIds:
-                return '旧连接确认已经失效，不能恢复设备通讯'
+                return (relay.REASON_CONNECTION_SUPERSEDED,
+                        '旧连接确认已经失效，不能恢复设备通讯')
             if record and record.connectionId == connection_id:
                 if not record.is_paired:
-                    return '连接已解除，旧确认不能自动恢复，请在主控端重新确认连接'
+                    return (relay.REASON_PAIRING_REVOKED,
+                            '连接已解除，旧确认不能自动恢复，请在主控端重新确认连接')
                 if record.fingerprint != beat.fingerprint:
-                    return '主控身份发生变化，请在主控端重新确认连接'
-                return ''
+                    return (relay.REASON_IDENTITY_MISMATCH,
+                            '主控身份发生变化，请在主控端重新确认连接')
+                return '', ''
             if request.kind != relay.KIND_CHECK_CONNECTION:
-                return '尚未验证主控连接，不能执行设备操作'
+                return relay.REASON_PEER_NOT_READY, '尚未验证主控连接，不能执行设备操作'
             candidates = {**self._admissible_peers(), request.peer: beat}
             arbitration = relay.arbitrate_roles(
                 self.peer_id, self.role, candidates, interval_s=self.heartbeat_interval_s,
-                accepted_master_ids=self.accepted_master_ids(), skew_ms=skew)
+                accepted_master_ids=self.accepted_master_ids(), skew_ms=skew,
+                monotonic_clock=self.monotonic_clock)
             if arbitration.conflict:
-                return f'{arbitration.reason}；请先解除原主控连接'
+                return relay.REASON_ROLE_CONFLICT, f'{arbitration.reason}；请先解除原主控连接'
             # 代次变化必须关闭旧 PTY，防止旧输入流继续操作设备。
             if record and self._sessions is not None:
                 self._sessions.stop_all()
@@ -507,7 +698,7 @@ class NodeRequestsMixin:
                 self.extension_tools.close_owner(beat.nodeId)
             self.pair_peer(beat.nodeId, peer_id=request.peer, connection_id=connection_id)
             self._emit('trust', f'已自动接受主控连接：{self._peer_display_label(request.peer)}')
-            return ''
+            return '', ''
 
     def _admissible_peers(self) -> dict:
         """参与角色仲裁的对端集合：未配对的实例一律排除。
@@ -587,13 +778,13 @@ class NodeRequestsMixin:
                                                 payload.get('transferId'))
         directory.mkdir(parents=True, exist_ok=True)
         output = []
-        deadline = time.monotonic() + relay_transfer.TIMEOUT
+        deadline = self.monotonic_clock() + relay_transfer.TIMEOUT
 
         def run(argv, *, raw=False):
             reason = self._authorize(request)
             if reason:
                 raise RuntimeError(reason)
-            remaining = deadline - time.monotonic()
+            remaining = deadline - self.monotonic_clock()
             if remaining <= 0:
                 raise TimeoutError('文件传输执行超时')
             # 固定 shell 辅助命令用独立 argv，设备路径不能变成 shell 语法。
@@ -638,7 +829,7 @@ class NodeRequestsMixin:
                 extra = {'package': relay_transfer.publish_upload(paths, directory / 'download.zip')}
         self._write_result(relay.Result(reqId=request.reqId, status=relay.STATUS_OK,
                                        exitCode=0, stdout='\n'.join(output), extra=extra,
-                                       agentId=self.peer_id, finishedAt=relay.now_iso()), path)
+                                       agentId=self.peer_id, finishedAt=self._now_iso()), path)
 
     def _serve_exec(self, path: str, request: relay.Request) -> None:
         argv = request.payload.get('argv')
@@ -650,7 +841,7 @@ class NodeRequestsMixin:
                 relay.Result(
                     reqId=request.reqId, status=relay.STATUS_REJECTED,
                     error=f'命令被策略拒绝：{reason}', agentId=self.peer_id,
-                    finishedAt=relay.now_iso(),
+                    finishedAt=self._now_iso(),
                 ),
                 path,
             )
@@ -662,14 +853,14 @@ class NodeRequestsMixin:
             self._write_result(
                 relay.Result(
                     reqId=request.reqId, status=relay.STATUS_ERROR,
-                    error=detail, agentId=self.peer_id, finishedAt=relay.now_iso(),
+                    error=detail, agentId=self.peer_id, finishedAt=self._now_iso(),
                 ),
                 path,
             )
             self._emit('reject', detail)
             return
 
-        started_at = relay.now_iso()
+        started_at = self._now_iso()
         timeout = float(request.payload.get('timeout') or DEFAULT_ADB_TIMEOUT_S)
         self._emit('command', f'执行 {argv} @ {device.get("key")}')
         outcome = relay_adb.execute(
@@ -684,7 +875,7 @@ class NodeRequestsMixin:
                 reqId=request.reqId, status=status,
                 exitCode=outcome.exitCode, stdout=outcome.stdout, stderr=outcome.stderr,
                 truncated=outcome.truncated, error=outcome.error, agentId=self.peer_id,
-                startedAt=started_at, finishedAt=relay.now_iso(), durationMs=outcome.elapsedMs,
+                startedAt=started_at, finishedAt=self._now_iso(), durationMs=outcome.elapsedMs,
                 extra={
                     'deviceKey': device.get('key', ''),
                     'exitCodeAvailable': outcome.exitCodeAvailable,
@@ -728,7 +919,7 @@ class NodeRequestsMixin:
             relay.Result(
                 reqId=request.reqId, status=relay.STATUS_OK, agentId=self.peer_id,
                 stdout=f'日志流已启动：{stream_id}（{argv}）',
-                finishedAt=relay.now_iso(),
+                finishedAt=self._now_iso(),
                 extra={'streamId': stream_id, 'deviceKey': device.get('key', '')},
             ),
             path,
@@ -747,7 +938,7 @@ class NodeRequestsMixin:
             relay.Result(
                 reqId=request.reqId, status=relay.STATUS_OK, agentId=self.peer_id,
                 stdout=f'日志流已停止：{stream_id}，累计 {stream.bytes_written} 字节',
-                finishedAt=relay.now_iso(),
+                finishedAt=self._now_iso(),
                 extra={'streamId': stream_id, 'bytesWritten': stream.bytes_written},
             ),
             path,
@@ -772,10 +963,10 @@ class NodeRequestsMixin:
             return
         cols = int(request.payload.get('cols') or 120)
         rows = int(request.payload.get('rows') or 40)
-        started = time.monotonic()
+        started = self.monotonic_clock()
         ok, reason = self._sessions.open(stream_id, device, cols=cols, rows=rows,
                                          owner=self._session_owner(request))
-        prepare_ms = round((time.monotonic() - started) * 1000)
+        prepare_ms = round((self.monotonic_clock() - started) * 1000)
         self._emit('info', f'终端准备耗时 {prepare_ms}ms（reqId {request.reqId}）')
         if not ok:
             self._fail_request(path, request, reason)
@@ -784,7 +975,7 @@ class NodeRequestsMixin:
             relay.Result(
                 reqId=request.reqId, status=relay.STATUS_OK, agentId=self.peer_id,
                 stdout=f'远端终端会话已开启：{stream_id}',
-                finishedAt=relay.now_iso(),
+                finishedAt=self._now_iso(),
                 extra={'streamId': stream_id, 'deviceKey': device.get('key', ''), 'cols': cols, 'rows': rows,
                        'prepareMs': prepare_ms},
             ),
@@ -805,7 +996,7 @@ class NodeRequestsMixin:
         self._write_result(
             relay.Result(
                 reqId=request.reqId, status=relay.STATUS_OK, agentId=self.peer_id,
-                stdout=f'窗口已调整：{stream_id}', finishedAt=relay.now_iso(),
+                stdout=f'窗口已调整：{stream_id}', finishedAt=self._now_iso(),
                 extra={'streamId': stream_id},
             ),
             path,
@@ -824,7 +1015,7 @@ class NodeRequestsMixin:
         self._write_result(
             relay.Result(
                 reqId=request.reqId, status=relay.STATUS_OK, agentId=self.peer_id,
-                stdout=f'远端终端会话已关闭：{stream_id}', finishedAt=relay.now_iso(),
+                stdout=f'远端终端会话已关闭：{stream_id}', finishedAt=self._now_iso(),
                 extra={'streamId': stream_id},
             ),
             path,
@@ -845,7 +1036,7 @@ class NodeRequestsMixin:
             relay.Result(
                 reqId=request.reqId,
                 status=relay.STATUS_REJECTED if rejected else relay.STATUS_ERROR,
-                error=reason, agentId=self.peer_id, finishedAt=relay.now_iso(),
+                error=reason, agentId=self.peer_id, finishedAt=self._now_iso(),
             ),
             path,
         )

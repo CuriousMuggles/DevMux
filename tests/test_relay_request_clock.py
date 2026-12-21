@@ -74,6 +74,24 @@ def run():
             slave._peers = {'slave': no_stamp, 'master': peers['master']}
             check('非共享目录载体（无服务器 mtime）时折算量为 0',
                   slave._request_clock_offset_ms(request) == 0.0)
+
+            # v2 路径必须传 ClockEstimate；无 clockSynced 键才是 legacy。
+            check('legacy 请求无 clockSynced 键',
+                  request.has_clock_fields is False)
+            v2_request = relay.Request(
+                reqId='r2', kind=relay.KIND_EXEC, peer='master', device={}, payload={},
+                createdAt=iso(now), expiresAt=iso(now + relay.DEFAULT_REQUEST_TTL_S),
+                clockSynced=True, clockOffsetMs=-skew_s * 1000.0, clockEpoch=1,
+            )
+            v2_request._clock_key_present = True
+            check('v2 请求带 clockSynced 键', v2_request.has_clock_fields is True)
+            synced = relay.ClockEstimate(offset_ms=-skew_s * 1000.0, synced=True,
+                                         degraded=False, epoch=1)
+            check('v2 且 synced 的 estimate 下刚下发请求未过期',
+                  v2_request.is_expired(now=now + skew_s, estimate=synced) is False)
+            degraded = relay.ClockEstimate(offset_ms=None, synced=False, degraded=True, epoch=1)
+            check('v2 未知/降级钟差 fail-closed 判过期',
+                  v2_request.is_expired(now=now + skew_s, estimate=degraded) is True)
         finally:
             slave.stop()
     return all(checks)

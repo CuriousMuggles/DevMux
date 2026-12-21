@@ -40,6 +40,29 @@ def run():
         request.kind = relay.KIND_EXEC
         check('普通设备请求授权同样不受离线旧主控阻止',
               slave._authorize(request) == '')
+        check('放行时 _authorize_detail 返回空码',
+              slave._authorize_detail(request) == ('', ''))
+        # 结构化拒绝码：非当前主控 -> unauthorized；角色仲裁冲突 -> role-conflict。
+        stale_master = relay.new_request(relay.KIND_CHECK_CONNECTION, 'old', payload={
+            'sourceNodeId': 'node-old', 'targetNodeId': 'node-slave',
+            'connectionId': f'{slave._connection_scope}.old-generation'})
+        code, message = slave._authorize_detail(stale_master)
+        check('离线/过期主控来源返回 peer-not-ready 可重试拒绝码',
+              code == relay.REASON_PEER_NOT_READY and bool(message)
+              and relay.REASON_RETRYABLE.get(code, False) is True)
+        conflict = beat('new2', 'master', 'node-new2', 0)
+        slave._peers['new2'] = conflict
+        slave.pair_peer('node-new2', peer_id='new2')
+        code, message = slave._authorize_detail(request)
+        check('双在线主控角色冲突返回 role-conflict 可重试码',
+              code == relay.REASON_ROLE_CONFLICT and relay.REASON_RETRYABLE.get(code) is True)
+        slave._peers.pop('new2')
+        slave._stop_flag.set()
+        code, _message = slave._authorize_detail(request)
+        check('停止后拒绝返回 unauthorized 不可重试码',
+              code == relay.REASON_UNAUTHORIZED
+              and relay.REASON_RETRYABLE.get(code) is False)
+        slave._stop_flag.clear()
         slave.stop()
 
         nodes = []

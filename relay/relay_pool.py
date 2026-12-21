@@ -68,14 +68,15 @@ def resolve_pool_root(base: str, pool_id: str = '') -> str:
     return os.path.join(base, POOL_DIR, check_peer_id(pool_id, '池标识'))
 
 
-def deployment_roots(base: str) -> dict[str, str]:
+def deployment_roots(base: str, *, file_ops=None) -> dict[str, str]:
     """只读发现指定共享目录的部署；不创建目录、不进入链接或非法名称。"""
     if not str(base or '').strip():
         return {}
+    ops = file_ops or relay_file_io.default_file_ops
     roots = {'': str(base)} if base else {}
     directory = os.path.join(str(base), POOL_DIR)
     try:
-        with os.scandir(directory) as entries:
+        with ops.scandir(directory) as entries:
             for entry in entries:
                 if valid_peer_id(entry.name) and entry.is_dir(follow_symlinks=False):
                     roots[entry.name] = resolve_pool_root(base, entry.name)
@@ -170,7 +171,14 @@ class RegistryEntry:
             return 0.0
         return float(self.fileMtimeMs) - stamp
 
-    def age_ms(self, now: Optional[float] = None, *, skew_ms: float = 0.0) -> float:
+    def age_ms(self, now: Optional[float] = None, *, skew_ms: float = 0.0,
+               server_clock=None, root: Optional[str] = None) -> float:
+        """年龄；提供 ``server_clock`` 时只信 ServerClock（无效返回 -1 = unknown）。"""
+        if server_clock is not None:
+            if root is None or not server_clock.valid(root) or self.fileMtimeMs <= 0:
+                return -1.0
+            age = server_clock.age_ms(root, self.fileMtimeMs)
+            return -1.0 if age is None else age
         return _shared_age_ms(self.fileMtimeMs, self.lastSeen, now, skew_ms)
 
     def is_stale(
@@ -179,50 +187,58 @@ class RegistryEntry:
         *,
         skew_ms: float = 0.0,
         lease_s: float = REGISTRY_LEASE_S,
+        server_clock=None,
+        root: Optional[str] = None,
     ) -> bool:
         """租约到期即视为该实例已退场，它占的槽位可以被复用。
 
         没有这层回收，池子会**结构性只增不减**（每个用过的实例留一条），槽位用满
         之后自动分配就失效了 —— 这是 v4 里「多余配置」的同一类问题，只是更硬。
+
+        ``server_clock`` 无效（服务端时钟不可信）时保守不回收（返回 False）。
         """
-        age = self.age_ms(now, skew_ms=skew_ms)
+        if server_clock is not None and (root is None or not server_clock.valid(root)):
+            return False
+        age = self.age_ms(now, skew_ms=skew_ms, server_clock=server_clock, root=root)
         if age < 0:
             return True
         return age > max(1.0, float(lease_s)) * 1000.0 + HEARTBEAT_GRACE_MS
 
 
-def read_registry(root: str) -> dict[str, RegistryEntry]:
+def read_registry(root: str, *, file_ops=None) -> dict[str, RegistryEntry]:
     """读池内所有实例注册项。读不出 JSON 的记录一律跳过（与 ``read_peers`` 同策）。"""
+    ops = file_ops or relay_file_io.default_file_ops
     out: dict[str, RegistryEntry] = {}
     directory = registry_dir(root)
     try:
-        names = sorted(os.listdir(directory))
+        with ops.scandir(directory) as entries:
+            names = sorted(entry.name for entry in entries)
     except OSError:
         return out
     for name in names:
         if not name.endswith('.json') or relay_store.is_provisional(name):
             continue
         path = os.path.join(directory, name)
-        data = relay_store.read_json(path)
+        data = relay_store.read_json_via(path, ops)
         if not isinstance(data, dict):
             continue
         entry = RegistryEntry.from_dict({**data, 'nodeId': data.get('nodeId') or name[:-5]})
         if not entry.nodeId:
             continue
         try:
-            entry.fileMtimeMs = relay_file_io.stat(path).st_mtime * 1000.0
+            entry.fileMtimeMs = ops.stat(path).st_mtime * 1000.0
         except OSError:
             entry.fileMtimeMs = 0.0
         out[entry.nodeId] = entry
     return out
 
 
-def write_registry_entry(root: str, entry: RegistryEntry) -> str:
+def write_registry_entry(root: str, entry: RegistryEntry, *, file_ops=None) -> str:
     """写本机自己的注册项（单写者：只写以自己实例键命名的那个文件）。"""
     entry.nodeId = check_peer_id(entry.nodeId, '实例键')
     os.makedirs(registry_dir(root), exist_ok=True)
     path = registry_path(root, entry.nodeId)
-    relay_store.atomic_write_json(path, entry.to_dict())
+    relay_store.atomic_write_json_via(path, entry.to_dict(), file_ops)
     return path
 
 
@@ -233,6 +249,8 @@ def allocate_slot(
     now: Optional[float] = None,
     skew_ms: float = 0.0,
     lease_s: float = REGISTRY_LEASE_S,
+    server_clock=None,
+    root: Optional[str] = None,
 ) -> int:
     """给本实例分配池内槽位：取最小的、没有被**在册实例**占用的正整数。
 
@@ -244,13 +262,15 @@ def allocate_slot(
     """
     self_entry = entries.get(str(self_node_id or ''))
     if self_entry is not None and int(self_entry.slot or 0) > 0:
-        if not self_entry.is_stale(now, skew_ms=skew_ms, lease_s=lease_s):
+        if not self_entry.is_stale(now, skew_ms=skew_ms, lease_s=lease_s,
+                                  server_clock=server_clock, root=root):
             return int(self_entry.slot)
     used: set[int] = set()
     for node_id, entry in entries.items():
         if node_id == str(self_node_id or ''):
             continue
-        if entry.is_stale(now, skew_ms=skew_ms, lease_s=lease_s):
+        if entry.is_stale(now, skew_ms=skew_ms, lease_s=lease_s,
+                          server_clock=server_clock, root=root):
             continue
         used.add(int(entry.slot or 0))
     slot = 1
@@ -278,6 +298,8 @@ def pool_snapshot(
     skew_ms: Optional[float] = None,
     lease_s: float = REGISTRY_LEASE_S,
     entries: Optional[dict] = None,
+    file_ops=None,
+    server_clock=None,
 ) -> dict:
     """池内全貌：谁在册、占哪个槽位、有没有撞车 —— 供界面展示与排障。
 
@@ -288,7 +310,7 @@ def pool_snapshot(
       这是既有的已知债（全中文主机名会一起退化成 ``pc``），池注册表让它第一次
       变得可见 —— 池能挡住看见与说话，但挡不住传输层按 peerId 命名文件这件事。
     """
-    entries = read_registry(root) if entries is None else entries
+    entries = read_registry(root, file_ops=file_ops) if entries is None else entries
     if skew_ms is None:
         skew_ms = observer_registry_skew_ms(entries, self_node_id)
     items: list[dict] = []
@@ -296,7 +318,8 @@ def pool_snapshot(
     by_peer: dict[str, list[str]] = {}
     for node_id in sorted(entries):
         entry = entries[node_id]
-        live = not entry.is_stale(now, skew_ms=skew_ms, lease_s=lease_s)
+        live = not entry.is_stale(now, skew_ms=skew_ms, lease_s=lease_s,
+                                 server_clock=server_clock, root=root)
         if live:
             if int(entry.slot or 0) > 0:
                 by_slot.setdefault(int(entry.slot), []).append(node_id)
@@ -313,7 +336,7 @@ def pool_snapshot(
             'appVersion': entry.appVersion,
             'online': live,
             'isSelf': node_id == str(self_node_id or ''),
-            'ageMs': entry.age_ms(now, skew_ms=skew_ms),
+            'ageMs': entry.age_ms(now, skew_ms=skew_ms, server_clock=server_clock, root=root),
             'lastSeen': entry.lastSeen,
         })
     return {

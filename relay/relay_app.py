@@ -79,6 +79,10 @@ class RelayConfig:
     allowWindows: bool = True
     managedSerials: list = field(default_factory=list)
     heartbeatIntervalS: float = 1.0
+    # 时钟同步模式：auto = v2（纪元+单调锚点）；legacy = 回滚到旧字段/旧判定。
+    clockSyncMode: str = 'auto'
+    # 发现周期（毫秒）；旧版/legacy 固定 1000ms。
+    discoveryIntervalMs: int = int(relay.ONLINE_DISCOVERY_INTERVAL_S * 1000)
 
     def to_dict(self) -> dict:
         return {
@@ -96,6 +100,8 @@ class RelayConfig:
             'allowWindows': bool(self.allowWindows),
             'managedSerials': list(self.managedSerials),
             'heartbeatIntervalS': float(self.heartbeatIntervalS),
+            'clockSyncMode': self.clockSyncMode,
+            'discoveryIntervalMs': int(self.discoveryIntervalMs),
         }
 
     @classmethod
@@ -122,6 +128,10 @@ class RelayConfig:
             allowWindows=bool(data.get('allowWindows', True)),
             managedSerials=[str(x) for x in (serials or []) if str(x).strip()],
             heartbeatIntervalS=min(1.0, float(data.get('heartbeatIntervalS') or 1.0)),
+            clockSyncMode=('legacy' if str(data.get('clockSyncMode') or 'auto').strip().lower() == 'legacy'
+                           else 'auto'),
+            discoveryIntervalMs=max(100, min(5000, int(data.get('discoveryIntervalMs') or
+                                                    int(relay.ONLINE_DISCOVERY_INTERVAL_S * 1000)))),
         )
 
     @property
@@ -136,6 +146,8 @@ class RelayConfig:
             return False, '池标识只能包含字母、数字、点、下划线和短横线，且不超过 41 字符'
         if self.nodeId and not relay.valid_peer_id(self.nodeId):
             return False, '实例键只能包含字母、数字、点、下划线和短横线，且不超过 41 字符'
+        if self.clockSyncMode not in ('auto', 'legacy'):
+            return False, '时钟同步模式只能是 auto 或 legacy'
         if self.enabled and not str(self.root or '').strip():
             return False, '启用跨机中转必须填写共享目录'
         if self.enabled:
@@ -366,7 +378,16 @@ def _serialize_lifecycle(method):
 
 
 class RelayController(ControllerStatusMixin, ControllerSessionMixin, ControllerWindowsMixin, ControllerPairingMixin):
-    """一个应用实例上的跨机中转运行态。主控与从机是同一份代码。"""
+    """一个应用实例上的跨机中转运行态。主控与从机是同一份代码。
+
+    类级时钟/IO 默认值只为测试替身（``__new__`` 构造）兜底；正常实例在
+    ``__init__`` 用注入值覆盖。
+    """
+
+    wall_clock = staticmethod(time.time)
+    monotonic_clock = staticmethod(time.monotonic)
+    file_ops = relay.default_file_ops
+
     def __init__(
         self,
         *,
@@ -387,7 +408,13 @@ class RelayController(ControllerStatusMixin, ControllerSessionMixin, ControllerW
         host_label: str = '',
         host_fingerprint: str = '',
         config_notice: str = '',
+        wall_clock=time.time,
+        monotonic_clock=time.monotonic,
+        file_ops=None,
     ):
+        self.wall_clock = wall_clock
+        self.monotonic_clock = monotonic_clock
+        self.file_ops = file_ops or relay.default_file_ops
         self.config_path = os.path.abspath(config_path)
         self.config_store = ConfigStore(self.config_path)
         self.config = load_config(self.config_path)
@@ -450,6 +477,14 @@ class RelayController(ControllerStatusMixin, ControllerSessionMixin, ControllerW
         self._last_status_sig = ''
         self._last_devices_sig = ''
         self._start_error = ''
+        # 阶段 3：会话对齐合并 + 状态/设备/对齐 50ms 去抖合并推送。
+        self._reconcile_running = False
+        self._reconcile_pending = False
+        self._dirty_lock = threading.Lock()
+        self._dirty_status = False
+        self._dirty_devices = False
+        self._dirty_reconcile = False
+        self._dirty_deadline = None
 
 
     # --- 生命周期 ---
@@ -709,6 +744,10 @@ class RelayController(ControllerStatusMixin, ControllerSessionMixin, ControllerW
                 local_devices_enabled=self.local_devices_enabled,
                 host_label=self._host_label,
                 host_fingerprint=self._host_fingerprint,
+                wall_clock=self.wall_clock,
+                monotonic_clock=self.monotonic_clock,
+                file_ops=self.file_ops,
+                clock_sync_mode=self.config.clockSyncMode,
             )
             started, reason = node.start()
             if not started:
@@ -725,12 +764,18 @@ class RelayController(ControllerStatusMixin, ControllerSessionMixin, ControllerW
             self._retired_windows.clear()
             self._notified_peers.clear()
             self._session_executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=4, thread_name_prefix='RelaySessionOpen')
+                max_workers=16, thread_name_prefix='RelaySessionOpen')
             self._connection_executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=4, thread_name_prefix='RelayConnectionCheck')
+                max_workers=16, thread_name_prefix='RelayConnectionCheck')
             self._maintenance_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=2, thread_name_prefix='RelayMaintenance')
             self._connection_futures = {}
+            with self._dirty_lock:
+                self._dirty_status = self._dirty_devices = self._dirty_reconcile = False
+                self._dirty_deadline = None
+            with self._lock:
+                self._reconcile_running = False
+                self._reconcile_pending = False
             self._thread = threading.Thread(target=self._loop, args=(self._stop_flag,),
                                             name='relay-controller', daemon=True)
             self._thread.start()

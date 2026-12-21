@@ -134,7 +134,7 @@ class LifecycleTests(unittest.TestCase):
         c = self.controller
         self.binding.update(opened=False, failures=4)
         for _ in range(3):
-            before = time.time()
+            before = c.monotonic_clock()
             c._open_session(self.key, self.binding, {})
             self.assertAlmostEqual(self.binding['nextAttempt'] - before, 60, delta=1)
         self.assertEqual(len([e for e in self.events if e['kind'] == 'reject']), 1)

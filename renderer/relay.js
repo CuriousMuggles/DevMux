@@ -54,6 +54,62 @@ export function relayPeerColor(peer) {
   return INSTANCE_COLORS[hash % INSTANCE_COLORS.length];
 }
 
+/** 新确认请求入队：正在显示确认框时不覆盖，等当前回答后再依次弹出。 */
+export function enqueueRelayPeerRequest(request) {
+  if (!request || !request.peerId) return false;
+  if (state.relay.status && state.relay.status.role === 'slave') return false;
+  if (state.relay.ignoredPeers[request.peerId]) return false;
+  if (state.relay.pendingPeer) {
+    if (state.relay.pendingPeer === request.peerId) return false;
+    if (!state.relay.pendingPeers.some(item => item.peerId === request.peerId)) {
+      state.relay.pendingPeers.push({ ...request });
+    }
+    return false;
+  }
+  showRelayConfirmDialog(request);
+  return true;
+}
+
+/** 逐项失败提示（纯函数，供 UI 与单测复用）。 */
+export function relayFormatConfirmFailures(results) {
+  const failures = [];
+  for (const [nodeId, item] of Object.entries(results || {})) {
+    if (!item || item.success) continue;
+    const label = item.nodeId || nodeId;
+    const message = item.message || item.reasonCode || '操作失败';
+    failures.push(`${label}：${message}`);
+  }
+  return failures;
+}
+
+/** 批量连接目标（纯函数）：selected=已勾选在线项；all=全部待确认/未连接在线项。 */
+export function relayBatchTargets(status, mode = 'selected', checkedNodes) {
+  const pairing = (status && status.pairing) || [];
+  if (!status || status.role !== 'master') return [];
+  if (mode === 'selected') {
+    const checked = checkedNodes instanceof Set ? checkedNodes : new Set(checkedNodes || []);
+    return pairing
+      .filter(item => item.nodeId && item.online && checked.has(item.nodeId))
+      .map(item => item.nodeId);
+  }
+  return pairing
+    .filter(item => item.nodeId && item.online && relayNeedsConfirm(status, item))
+    .map(item => item.nodeId);
+}
+
+function relayNeedsConfirm(status, item) {
+  if (!item || !item.online || status.conflict) return false;
+  const sameRole = !!(item.roleLabel && item.roleLabel === status.roleLabel);
+  if (sameRole) return false;
+  const peer = (status.peers || []).find(entry => entry.peerId === item.peerId);
+  const needsIdentity = !!(peer && peer.needsConfirmation);
+  const state = item.connectionState;
+  if (needsIdentity) return true;
+  if (state === 'disconnected' || state === 'local-confirmation'
+      || state === 'waiting-peer-confirmation' || state === 'check-failed') return true;
+  return !item.paired;
+}
+
 export function showRelayConfirmDialog(request) {
   if (state.relay.status && state.relay.status.role === 'slave') return;
   const overlay = document.getElementById('relay-confirm-overlay');
@@ -100,6 +156,14 @@ export async function answerRelayConfirm(accept) {
     result.output || ''
   );
   await refreshRelayStatus();
+  // 依次弹出入队的下一条确认请求（不覆盖正在显示的确认）。
+  while (state.relay.pendingPeers.length) {
+    const next = state.relay.pendingPeers.shift();
+    if (!next || !next.peerId || state.relay.ignoredPeers[next.peerId]) continue;
+    if (state.relay.pendingPeer) break;
+    showRelayConfirmDialog(next);
+    break;
+  }
 }
 
 // 跨机时「离线」有两种完全不同的原因：对端被关掉了，还是它的中转节点卡住了。
@@ -158,6 +222,7 @@ export function relayVisibleState(status) {
     checking: '正在验证',
     'check-failed': '验证失败',
     connected: '通讯已验证',
+    disconnected: '已主动断开',
     offline: '对端离线',
     'role-mismatch': '角色不匹配',
     'waiting-master': '等待主控连接',
@@ -191,14 +256,7 @@ export function renderRelayPool(status) {
     const previous = pairSelect.value;
     pairSelect.replaceChildren();
     for (const item of pairing) {
-      const stateLabel = item.connectionState === 'connected' ? '已连接'
-        : item.connectionState === 'waiting-peer-confirmation' ? '等待对端确认'
-        : item.connectionState === 'check-failed' ? '验证失败'
-        : item.connectionState === 'role-mismatch' ? '角色不匹配'
-        : item.connectionState === 'checking' ? '主控已确认 · 验证中'
-        : !item.online ? '离线'
-        : item.paired ? '本机已确认'
-        : item.state === 'revoked' ? '已解除' : '待本机确认';
+      const stateLabel = relayPairStateLabel(item);
       const roleText = item.roleLabel ? `${item.roleLabel} ` : '';
       const light = !item.online ? '🔴' : item.connectionState === 'connected' && !status.conflict ? '🟢' : '🟡';
       const hostText = item.host || item.peerId || item.nodeId;
@@ -218,11 +276,78 @@ export function renderRelayPool(status) {
     if (pairing.some(item => item.nodeId === previous)) pairSelect.value = previous;
     pairSelect.disabled = !pairing.length;
   }
+  renderRelayPairList(status, pairing);
   syncRelayPairButtons();
   const pairNote = document.getElementById('relay-pair-note');
   if (pairNote) {
     pairNote.textContent = '主控选择从机并确认后自动验证连接，从机无需操作。只有验证成功后才能管理远端设备。';
     pairNote.title = pairNote.textContent;
+  }
+}
+
+export function relayPairStateLabel(item) {
+  return item.connectionState === 'connected' ? '已连接'
+    : item.connectionState === 'waiting-peer-confirmation' ? '等待对端确认'
+    : item.connectionState === 'disconnected' ? '已主动断开'
+    : item.connectionState === 'check-failed' ? '验证失败'
+    : item.connectionState === 'role-mismatch' ? '角色不匹配'
+    : item.connectionState === 'checking' ? '主控已确认 · 验证中'
+    : !item.online ? '离线'
+    : item.paired ? '本机已确认'
+    : item.state === 'revoked' ? '已解除' : '待本机确认';
+}
+
+/** 配对列表：每行复选框（data-node-id）+ 断开连接/解除配对双动作。 */
+export function renderRelayPairList(status, pairing) {
+  const list = document.getElementById('relay-pair-list');
+  if (!list) return;
+  const master = status.role === 'master';
+  list.hidden = !master;
+  const nodeIds = new Set(pairing.map(item => item.nodeId).filter(Boolean));
+  if (!(state.relay.checkedNodes instanceof Set)) state.relay.checkedNodes = new Set();
+  for (const nodeId of [...state.relay.checkedNodes]) {
+    if (!nodeIds.has(nodeId)) state.relay.checkedNodes.delete(nodeId);
+  }
+  list.replaceChildren();
+  for (const item of pairing) {
+    const nodeId = String(item.nodeId || '');
+    if (!nodeId) continue;
+    const row = document.createElement('div');
+    row.className = 'relay-pair-item';
+    row.dataset.nodeId = nodeId;
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'relay-pair-check';
+    checkbox.dataset.nodeId = nodeId;
+    checkbox.checked = state.relay.checkedNodes.has(nodeId);
+    checkbox.disabled = !master || !item.online;
+    checkbox.setAttribute('aria-label', `选择 ${relayPeerLabel(item)}`);
+    const label = document.createElement('span');
+    label.className = 'relay-pair-item-label';
+    label.textContent = `${item.online ? '🟢' : '🔴'} ${relayPeerLabel(item)} ｜ `
+      + `${item.roleLabel || ''} ${relayPairStateLabel(item)}`;
+    row.append(checkbox, label);
+    if (master) {
+      const actions = document.createElement('span');
+      actions.className = 'relay-pair-item-actions';
+      const disconnect = document.createElement('button');
+      disconnect.type = 'button';
+      disconnect.className = 'tool-btn relay-pair-disconnect';
+      disconnect.dataset.nodeId = nodeId;
+      disconnect.textContent = '断开连接';
+      disconnect.title = '断开连接但保留配对；不会自动重连，需重新确认连接';
+      disconnect.disabled = !(item.paired || item.connectionState === 'connected');
+      const unpair = document.createElement('button');
+      unpair.type = 'button';
+      unpair.className = 'tool-btn relay-pair-unpair';
+      unpair.dataset.nodeId = nodeId;
+      unpair.textContent = '解除配对';
+      unpair.title = '删除配对与信任并断开连接';
+      unpair.disabled = !item.paired;
+      actions.append(disconnect, unpair);
+      row.append(actions);
+    }
+    list.append(row);
   }
 }
 
@@ -319,6 +444,19 @@ export function syncRelayPairButtons() {
   pairBtn.textContent = needsIdentity ? '重新确认身份' : needsReconnect ? '重新确认连接'
     : (item && item.paired ? '主控已确认' : '确认连接');
   unpairBtn.disabled = !master || !hasTarget || !(item && item.paired);
+  const connectSelected = document.getElementById('relay-connect-selected');
+  const connectAll = document.getElementById('relay-connect-all');
+  const busy = relayConfigDirty() || !status.running;
+  if (connectSelected) {
+    const targets = relayBatchTargets(status, 'selected', state.relay.checkedNodes);
+    connectSelected.disabled = !master || busy || targets.length === 0;
+    connectSelected.textContent = targets.length ? `连接所选（${targets.length}）` : '连接所选';
+  }
+  if (connectAll) {
+    const targets = relayBatchTargets(status, 'all', state.relay.checkedNodes);
+    connectAll.disabled = !master || busy || targets.length === 0;
+    connectAll.textContent = targets.length ? `全部连接待确认（${targets.length}）` : '全部连接待确认';
+  }
   renderRelayNextAction(status, item, peer);
 }
 
@@ -380,6 +518,81 @@ export async function unpairSelectedPeer() {
   const result = await callWS('relay-unpair-peer', { nodeId }, 20000);
   showToast(result.success ? 'success' : 'error', '跨机中转配对', result.output || '');
   await refreshRelayStatus();
+}
+
+/** 批量确认连接：逐项失败分别 toast；成功项立即验证，不等其它项。 */
+export async function confirmRelayPeers(nodeIds, title = '确认连接') {
+  if ((state.relay.status || {}).role !== 'master') return;
+  const ids = (nodeIds || []).filter(Boolean);
+  if (!ids.length) return;
+  const result = await callWS('relay-confirm-peers', { nodeIds: ids, accept: true }, 20000);
+  const results = result.results || {};
+  const failures = relayFormatConfirmFailures(results);
+  if (failures.length) {
+    for (const failure of failures) showToast('error', '确认连接失败', failure);
+  }
+  if (result.success) {
+    showToast('success', title, result.output || `已确认 ${ids.length} 项`);
+  } else if (!failures.length) {
+    showToast('error', title, result.output || '确认连接失败');
+  }
+  await refreshRelayStatus();
+}
+
+export async function confirmSelectedRelayPeers() {
+  const ids = relayBatchTargets(state.relay.status, 'selected', state.relay.checkedNodes);
+  await confirmRelayPeers(ids, '连接所选');
+}
+
+export async function confirmAllPendingRelayPeers() {
+  const ids = relayBatchTargets(state.relay.status, 'all', state.relay.checkedNodes);
+  await confirmRelayPeers(ids, '全部连接待确认');
+}
+
+/** 主动断开（保留配对）：对端不会自动重连，需再次确认连接。 */
+export async function disconnectRelayPeers(nodeIds) {
+  const ids = (nodeIds || []).filter(Boolean);
+  if ((state.relay.status || {}).role !== 'master' || !ids.length) return;
+  const result = await callWS('relay-disconnect-peers', { nodeIds: ids }, 20000);
+  const failures = relayFormatConfirmFailures(result.results || {});
+  if (failures.length) {
+    for (const failure of failures) showToast('error', '断开连接失败', failure);
+  } else if (result.success) {
+    showToast('success', '断开连接', result.output || '已断开连接（保留配对），不会自动重连');
+  } else {
+    showToast('error', '断开连接', result.output || '断开连接失败');
+  }
+  await refreshRelayStatus();
+}
+
+export async function unpairRelayPeer(nodeId) {
+  if (!nodeId) return;
+  const result = await callWS('relay-unpair-peer', { nodeId }, 20000);
+  showToast(result.success ? 'success' : 'error', '解除配对', result.output || '');
+  await refreshRelayStatus();
+}
+
+function onRelayPairListChange(event) {
+  const target = event.target;
+  if (!target || !target.classList || !target.classList.contains('relay-pair-check')) return;
+  const nodeId = String(target.dataset.nodeId || '');
+  if (!nodeId) return;
+  if (!(state.relay.checkedNodes instanceof Set)) state.relay.checkedNodes = new Set();
+  if (target.checked) state.relay.checkedNodes.add(nodeId);
+  else state.relay.checkedNodes.delete(nodeId);
+  syncRelayPairButtons();
+}
+
+function onRelayPairListClick(event) {
+  const button = event.target && event.target.closest ? event.target.closest('button[data-node-id]') : null;
+  if (!button) return;
+  const nodeId = String(button.dataset.nodeId || '');
+  if (!nodeId) return;
+  if (button.classList.contains('relay-pair-disconnect')) {
+    disconnectRelayPeers([nodeId]);
+  } else if (button.classList.contains('relay-pair-unpair')) {
+    unpairRelayPeer(nodeId);
+  }
 }
 
 // --- 配置弹窗（入口：菜单栏 → 工具 → 跨机中转配置…）---
@@ -931,6 +1144,15 @@ export function initRelay() {
   if (pairBtn) pairBtn.addEventListener('click', () => { pairSelectedPeer(); });
   const unpairBtn = document.getElementById('relay-unpair');
   if (unpairBtn) unpairBtn.addEventListener('click', () => { unpairSelectedPeer(); });
+  const pairList = document.getElementById('relay-pair-list');
+  if (pairList) {
+    pairList.addEventListener('change', onRelayPairListChange);
+    pairList.addEventListener('click', onRelayPairListClick);
+  }
+  const connectSelected = document.getElementById('relay-connect-selected');
+  if (connectSelected) connectSelected.addEventListener('click', () => { confirmSelectedRelayPeers(); });
+  const connectAll = document.getElementById('relay-connect-all');
+  if (connectAll) connectAll.addEventListener('click', () => { confirmAllPendingRelayPeers(); });
   const confirmAccept = document.getElementById('relay-confirm-accept');
   if (confirmAccept) confirmAccept.addEventListener('click', () => answerRelayConfirm(true));
   const confirmIgnore = document.getElementById('relay-confirm-ignore');

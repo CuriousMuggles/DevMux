@@ -231,3 +231,82 @@ class PairingStore:
     def forget(self, node_id: str) -> bool:
         self._ensure()
         return self._records.pop(str(node_id or ''), None) is not None and self.save()
+
+
+class TombstoneStore:
+    """主动断开/解除配对的持久墓碑（本地文件，双键 nodeId/peerId）。
+
+    墓碑跨进程重启有效，不依赖墙钟：对端重新上线、验证重试、软验证事件都不得
+    自动恢复连接，只有用户再次显式确认连接（confirm_peers accept=true）才清除。
+    """
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self._lock = __import__('threading').RLock()
+        self._nodes: dict[str, dict] = {}
+        self._peers: dict[str, dict] = {}
+        self.load()
+
+    def load(self) -> None:
+        data = relay_store.read_json(self.path) or {}
+        nodes = data.get('nodes') if isinstance(data.get('nodes'), dict) else {}
+        peers = data.get('peers') if isinstance(data.get('peers'), dict) else {}
+        with self._lock:
+            self._nodes = {str(key): dict(value) for key, value in nodes.items() if isinstance(value, dict)}
+            self._peers = {str(key): dict(value) for key, value in peers.items() if isinstance(value, dict)}
+
+    def save(self) -> bool:
+        with self._lock:
+            payload = {'schema': RELAY_SCHEMA, 'nodes': dict(self._nodes), 'peers': dict(self._peers)}
+        try:
+            relay_store.atomic_write_json(self.path, payload)
+        except OSError:
+            return False
+        return True
+
+    def add(self, *, node_id: str = '', peer_id: str = '') -> None:
+        node_id = str(node_id or '')
+        peer_id = str(peer_id or '')
+        if not node_id and not peer_id:
+            return
+        entry = {'peerId': peer_id, 'at': relay_store.now_iso()}
+        with self._lock:
+            if node_id:
+                self._nodes[node_id] = entry
+            if peer_id:
+                self._peers[peer_id] = {'nodeId': node_id, 'at': entry['at']}
+        self.save()
+
+    def has(self, *, node_id: str = '', peer_id: str = '') -> bool:
+        node_id = str(node_id or '')
+        peer_id = str(peer_id or '')
+        with self._lock:
+            if node_id and node_id in self._nodes:
+                return True
+            if peer_id and peer_id in self._peers:
+                return True
+        return False
+
+    def clear(self, *, node_id: str = '', peer_id: str = '') -> bool:
+        node_id = str(node_id or '')
+        peer_id = str(peer_id or '')
+        changed = False
+        with self._lock:
+            # 双键清理：nodeId / peerId 任一侧匹配即移除交叉引用。
+            for key in list(self._nodes):
+                entry = self._nodes[key]
+                if (node_id and key == node_id) or (peer_id and entry.get('peerId') == peer_id):
+                    del self._nodes[key]
+                    changed = True
+            for key in list(self._peers):
+                entry = self._peers[key]
+                if (peer_id and key == peer_id) or (node_id and entry.get('nodeId') == node_id):
+                    del self._peers[key]
+                    changed = True
+        if changed:
+            self.save()
+        return changed
+
+    def entries(self) -> dict:
+        with self._lock:
+            return {'nodes': dict(self._nodes), 'peers': dict(self._peers)}

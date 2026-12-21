@@ -25,6 +25,7 @@ from .relay_constants import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
     HEARTBEAT_GRACE_MS,
     HEARTBEAT_MISS_COUNT,
+    PEER_CAPS,
     RELAY_SCHEMA,
     role_label,
 )
@@ -77,6 +78,8 @@ class PeerHeartbeat:
     # 只属于读端的观测状态，不能写回共享目录或配置。
     sequenceObserved: bool = False
     lastSequenceAdvanceMono: float = -1.0
+    # 心跳能力位（与清单 features/requiredFeatures 完全隔离，禁止并入）。
+    caps: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -88,6 +91,7 @@ class PeerHeartbeat:
     @classmethod
     def from_dict(cls, data: dict) -> 'PeerHeartbeat':
         devices = data.get('devices')
+        caps = data.get('caps')
         return cls(
             peerId=str(data.get('peerId', '')),
             role=str(data.get('role', '')),
@@ -106,7 +110,12 @@ class PeerHeartbeat:
             uptimeSeconds=max(0, int(data.get('uptimeSeconds') or 0)),
             controlJournal=max(0, int(data.get('controlJournal') or 0)),
             connectionScope=str(data.get('connectionScope') or ''),
+            caps=[str(item) for item in caps if isinstance(item, str)]
+            if isinstance(caps, list) else [],
         )
+
+    def has_cap(self, cap: str) -> bool:
+        return cap in (self.caps or ())
 
     @property
     def roleLabel(self) -> str:
@@ -131,7 +140,8 @@ class PeerHeartbeat:
             return 0.0
         return float(self.fileMtimeMs) - beat
 
-    def age_ms(self, now: Optional[float] = None, *, skew_ms: float = 0.0) -> float:
+    def age_ms(self, now: Optional[float] = None, *, skew_ms: float = 0.0,
+               mono_now: Optional[float] = None) -> float:
         """距上次心跳的时长（毫秒）。
 
         **不能**直接拿 ``heartbeatAt`` 减本机时钟：那是写者机器的墙上时钟，而两台
@@ -152,7 +162,8 @@ class PeerHeartbeat:
         if self.sequenceObserved:
             if self.lastSequenceAdvanceMono < 0:
                 return -1.0  # 初见旧值不能证明在线，必须观察到下一次推进。
-            return max(0.0, (time.monotonic() - self.lastSequenceAdvanceMono) * 1000.0)
+            current = time.monotonic() if mono_now is None else float(mono_now)
+            return max(0.0, (current - self.lastSequenceAdvanceMono) * 1000.0)
         return _shared_age_ms(self.fileMtimeMs, self.heartbeatAt, now, skew_ms)
 
     def is_stale(
@@ -161,6 +172,7 @@ class PeerHeartbeat:
         now: Optional[float] = None,
         *,
         skew_ms: float = 0.0,
+        mono_now: Optional[float] = None,
     ) -> bool:
         """超过 ``interval × HEARTBEAT_MISS_COUNT + 容差`` 未刷新即判离线。
 
@@ -169,7 +181,7 @@ class PeerHeartbeat:
         6 秒门槛上。判离线本来就不需要精确到秒（新操作在本地 fail-fast，不等超时），
         所以宁可放宽，也不要让健康的对端在两拍之间闪一下离线。
         """
-        age = self.age_ms(now, skew_ms=skew_ms)
+        age = self.age_ms(now, skew_ms=skew_ms, mono_now=mono_now)
         if age < 0:
             return True
         if self.sequenceObserved:
@@ -182,15 +194,16 @@ class PeerHeartbeat:
 class HeartbeatSequenceObserver:
     """读端独立计时，只认同一启动代次递增序号，不使用墙钟或mtime。"""
 
-    def __init__(self):
+    def __init__(self, monotonic_clock=time.monotonic):
         self._states = {}
         self._retired = {}
         self._lock = threading.Lock()
+        self._mono = monotonic_clock
 
     def observe(self, beat, *, channel='', now=None):
         if beat.heartbeatSeq <= 0:
             return beat  # 旧端保留原共享目录时基的兼容规则。
-        observed_at = time.monotonic() if now is None else float(now)
+        observed_at = float(self._mono()) if now is None else float(now)
         key = (channel, beat.peerId)
         identity = (beat.nodeId, beat.pid, beat.startedAt)
         with self._lock:
@@ -238,45 +251,43 @@ def peer_heartbeat_path(peers_dir: str, peer_id: str) -> str:
 
 
 def write_heartbeat(peers_dir: str, beat: PeerHeartbeat, *, snapshot: bool = False,
-                    pulse_only: bool = False, publish_pulse: bool = True) -> str:
+                    pulse_only: bool = False, publish_pulse: bool = True,
+                    file_ops=None) -> str:
     """写入自己的心跳。本机 peerId 非法属于配置错误，直接抛出而不是静默跳过。"""
+    ops = file_ops or relay_file_io.default_file_ops
     beat.peerId = check_peer_id(beat.peerId)
     path = peer_heartbeat_path(peers_dir, beat.peerId)
     if snapshot and publish_pulse:
         # 同名 JSON 的原子替换可能被 SMB 继续缓存旧对象；独立追加日志保持文件身份。
         pulse_path = heartbeat_pulse_path(peers_dir, beat)
-        with open(pulse_path, 'ab') as pulse:
+        with ops.open_append(pulse_path) as pulse:
             # 同一文件对象内回卷，避免长期运行无限增长；绝不替换文件身份。
             if pulse.tell() >= 2 * 1024 * 1024:
                 pulse.truncate(0)
             pulse.write((json.dumps(beat.to_dict(), ensure_ascii=False) + '\n').encode('utf-8'))
     if pulse_only:
         return path
-    relay_store.atomic_write_json(path, beat.to_dict())
+    relay_store.atomic_write_json_via(path, beat.to_dict(), ops)
     if snapshot:
         # 唯一文件名避免 SMB 长期复用同一路径的旧内容；旧端仍读取原文件。
         prefix = f'{beat.peerId}.beat-{beat.pid}-'
         snapshot_path = os.path.join(peers_dir, f'{prefix}{uuid.uuid4().hex}.beat')
-        relay_store.atomic_write_json(snapshot_path, beat.to_dict())
+        relay_store.atomic_write_json_via(snapshot_path, beat.to_dict(), ops)
         # 只清理本机自己 peerId 的快照，保留最新三份供并发读取；不删除别人的历史。
-        # 同一 peerId 是单写者（含重启后的新 pid 也属同一身份的延续），所以按
-        # peerId 全量保留三份即可 —— 旧实现只清当前 pid 前缀，每次重启都会把
-        # 上一个实例的快照永久留下（实测 peers/ 里累积了 250 个 500B 的 beat 文件）。
-        # 一次目录枚举取得元数据，避免每个快照再发一次 SMB 查询。
         own = []
         beat_pattern = re.compile(rf'^{re.escape(beat.peerId)}\.beat-\d+-[0-9a-f]+\.beat$')
-        with os.scandir(peers_dir) as entries:
+        with ops.scandir(peers_dir) as entries:
             for entry in entries:
                 if not beat_pattern.match(entry.name):
                     continue
                 try:
-                    own.append((entry.stat().st_mtime, entry.path))
+                    own.append((ops.stat(entry.path).st_mtime, entry.path))
                 except OSError:
                     continue
         own.sort()
         for _mtime, old in own[:-3]:
             try:
-                os.unlink(old)
+                ops.unlink(old)
             except OSError:
                 pass
     return path
@@ -311,7 +322,8 @@ def _pid_alive(pid: int) -> bool:
         return True  # 拿不准时按「还活着」处理：宁可留着，不可误删活跃对端
 
 
-def purge_dead_pulses(peers_dir: str, peer_id: str, *, self_pid: int) -> list[str]:
+def purge_dead_pulses(peers_dir: str, peer_id: str, *, self_pid: int,
+                      file_ops=None) -> list[str]:
     """清理本机自己 peerId 下、已停止进程遗留的 pulse 心跳日志，返回删除的文件名。
 
     ``peers/<peerId>.pulse-<pid>-<generation>`` 是实例运行期的追加日志（2MB 上限），
@@ -320,9 +332,10 @@ def purge_dead_pulses(peers_dir: str, peer_id: str, *, self_pid: int) -> list[st
     的 pulse 清掉即可回收空间；pid 仍存活（防御性保留同机兄弟）的一律不碰。
     """
     removed: list[str] = []
+    ops = file_ops or relay_file_io.default_file_ops
     pattern = re.compile(rf'^{re.escape(check_peer_id(peer_id))}\.pulse-(\d+)-[0-9a-f]{{12}}$')
     try:
-        with os.scandir(peers_dir) as entries:
+        with ops.scandir(peers_dir) as entries:
             for entry in entries:
                 match = pattern.match(entry.name)
                 if not match:
@@ -330,7 +343,7 @@ def purge_dead_pulses(peers_dir: str, peer_id: str, *, self_pid: int) -> list[st
                 if int(match.group(1)) == int(self_pid) or _pid_alive(int(match.group(1))):
                     continue
                 try:
-                    os.unlink(entry.path)
+                    ops.unlink(entry.path)
                     removed.append(entry.name)
                 except OSError:
                     continue
@@ -339,106 +352,339 @@ def purge_dead_pulses(peers_dir: str, peer_id: str, *, self_pid: int) -> list[st
     return removed
 
 
-def drop_own_pulse(peers_dir: str, beat: PeerHeartbeat) -> bool:
+def drop_own_pulse(peers_dir: str, beat: PeerHeartbeat, *, file_ops=None) -> bool:
     """正常退出时删除本机自己的 pulse 心跳日志（谁写谁清）。"""
+    ops = file_ops or relay_file_io.default_file_ops
     try:
         path = heartbeat_pulse_path(peers_dir, beat)
-        if os.path.isfile(path):
-            os.unlink(path)
+        if ops.exists(path):
+            ops.unlink(path)
             return True
     except OSError:
         pass
     return False
 
 
-def read_heartbeat_pulse(peers_dir: str, beat: PeerHeartbeat) -> PeerHeartbeat:
-    """只读尾部完整记录；大小属性陈旧时继续读到真实 EOF，不截掉新心跳。"""
-    path = heartbeat_pulse_path(peers_dir, beat)
-    try:
-        info = relay_file_io.stat(path)
-        offset = max(0, info.st_size - 65536)
-        content = relay_file_io.read_bytes(path, offset)
-        if offset and not content:
-            # 回卷后旧大小属性可能仍大于真实文件，归零读取完整新一拍。
-            content = relay_file_io.read_bytes(path)
-        lines = content.split(b'\n')[:-1]
-        for line in reversed(lines):
+@dataclass
+class PulseRead:
+    """pulse 增量读取结果：``changed`` 有新推进、``unchanged`` 未变化、``failed`` 读失败。"""
+
+    status: str
+    beat: Optional[PeerHeartbeat] = None
+    mtime_ms: float = 0.0
+
+
+class PulseCache:
+    """pulse 文件增量读取缓存（键为 peers 目录 + 文件名；独立锁，不持 ``_io_lock``）。
+
+    记录 ``last_size/last_seq/latest/consumed/mtime_ms``：目录枚举读到同一
+    ``(size, mtime)`` 直接返回 ``unchanged`` 不发读请求；增长时只读新增字节并
+    按完整行解析，尾部半行留待下次拼接；截断/身份或序号校验失败回退尾部 64KB。
+    """
+
+    MAX_TAIL_BYTES = 65536
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._items: dict[str, dict] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+    def _cached(self, key: str) -> Optional[dict]:
+        with self._lock:
+            entry = self._items.get(key)
+            return dict(entry) if entry is not None else None
+
+    def _store(self, key: str, entry: dict) -> None:
+        with self._lock:
+            self._items[key] = entry
+
+    def invalidate(self, path: str) -> None:
+        with self._lock:
+            self._items.pop(os.path.abspath(path), None)
+
+    @staticmethod
+    def _parse_latest(data: bytes, expected_peer_id: Optional[str]) -> tuple[Optional[PeerHeartbeat], int]:
+        """从字节块解析最新一条完整记录，返回 ``(beat, 完整行结束偏移)``。"""
+        newline = data.rfind(b'\n')
+        if newline < 0:
+            return None, -1
+        complete = data[:newline + 1]
+        for raw in reversed(complete.split(b'\n')[:-1]):
+            if not raw.strip():
+                continue
             try:
-                latest = PeerHeartbeat.from_dict(json.loads(line.decode('utf-8')))
+                payload = json.loads(raw.decode('utf-8'))
+                if not isinstance(payload, dict):
+                    continue
+                beat = PeerHeartbeat.from_dict(payload)
             except (ValueError, TypeError, UnicodeError):
                 continue
-            if (latest.peerId != beat.peerId or latest.pid != beat.pid
-                    or latest.startedAt != beat.startedAt or latest.nodeId != beat.nodeId):
-                continue
-            if (latest.heartbeatSeq >= beat.heartbeatSeq if latest.heartbeatSeq
-                    else latest.heartbeatAt >= beat.heartbeatAt):
-                latest.fileMtimeMs = relay_file_io.stat(path).st_mtime * 1000.0
-                return latest
-            break
-    except OSError:
-        pass
-    return beat
-
-
-def read_peers(peers_dir: str) -> dict[str, PeerHeartbeat]:
-    """读取全部对端心跳；损坏、半截或 peerId 非法的记录一律跳过。
-
-    peerId 会被拼成目录名与文件名，而它来自共享目录里的内容，因此这里必须
-    过滤：一个写着 ``../../`` 的心跳文件不能变成上层的路径片段。
-
-    顺带把每个文件的 **mtime** 记进 ``PeerHeartbeat.fileMtimeMs``：它由共享目录
-    服务器打戳，是跨机判断「这条心跳还新不新鲜」时唯一可信的时基（见
-    ``PeerHeartbeat.age_ms``）。stat 失败只意味着退化成老算法，不该让整条心跳消失。
-    """
-    peers: dict[str, PeerHeartbeat] = {}
-    # 按文件名先分组并选最新版本；旧快照只在新文件已消失或损坏时回退。
-    # 共享目录的目录项本身携带 mtime，无需逐文件重复枚举整个目录。
-    candidates = {}
-    try:
-        with os.scandir(peers_dir) as entries:
-            for entry in entries:
-                if entry.name.endswith('.json'):
-                    identity = entry.name[:-5]
-                    priority = 0
-                else:
-                    match = re.fullmatch(r'(.+)\.beat-\d+-[0-9a-f]+\.beat', entry.name)
-                    if not match:
-                        continue
-                    identity = match.group(1)
-                    priority = 1
-                if not valid_peer_id(identity):
-                    continue
-                try:
-                    mtime = entry.stat().st_mtime * 1000.0
-                except OSError:
-                    continue
-                candidates.setdefault(identity, []).append((mtime, priority, entry.path))
-    except OSError:
-        return peers
-    for identity, versions in candidates.items():
-        if relay_file_io.is_remote(peers_dir):
-            # SMB 目录项可滞后数秒。直接查询稳定心跳的原生句柄补充最新 mtime，
-            # 内容仍经无缓存读取；唯一快照作为兼容与瞬时替换的回退。
-            stable_path = peer_heartbeat_path(peers_dir, identity)
-            try:
-                fresh_mtime = relay_file_io.stat(stable_path).st_mtime * 1000.0
-                versions = [v for v in versions if v[2] != stable_path]
-                versions.append((fresh_mtime, 0, stable_path))
-            except OSError:
-                pass
-        for mtime, _priority, path in sorted(versions, reverse=True):
-            data = relay_store.read_json(path)
-            if not data:
-                continue
-            beat = PeerHeartbeat.from_dict(data)
             if not valid_peer_id(beat.peerId):
                 continue
-            beat.fileMtimeMs = mtime
-            beat = read_heartbeat_pulse(peers_dir, beat)
-            previous = peers.get(beat.peerId)
-            if previous is None or beat.fileMtimeMs >= previous.fileMtimeMs:
-                peers[beat.peerId] = beat
-            break
+            if expected_peer_id and beat.peerId != expected_peer_id:
+                continue
+            return beat, newline + 1
+        return None, newline + 1
+
+    def read_path(
+        self,
+        path: str,
+        *,
+        expected_peer_id: Optional[str] = None,
+        file_ops=None,
+        stat_meta: Optional[tuple] = None,
+    ) -> PulseRead:
+        """读取一个 pulse 文件；``stat_meta=(size, mtime_ms)`` 可免去一次 uncached stat。"""
+        ops = file_ops or relay_file_io.default_file_ops
+        key = os.path.abspath(path)
+        cached = self._cached(key)
+        if stat_meta is None:
+            try:
+                info = ops.stat(path)
+                size = int(info.st_size)
+                mtime_ms = float(info.st_mtime) * 1000.0
+            except OSError:
+                latest = cached.get('latest') if cached else None
+                return PulseRead('failed', latest, 0.0)
+        else:
+            size = int(stat_meta[0])
+            mtime_ms = float(stat_meta[1])
+        if cached is not None:
+            same_identity = (expected_peer_id is None
+                             or cached.get('peer_id') in (None, '', expected_peer_id))
+            if (same_identity and int(cached.get('last_size', -1)) == size
+                    and abs(float(cached.get('mtime_ms', -1.0)) - mtime_ms) < 0.5):
+                latest = cached.get('latest')
+                if latest is not None:
+                    latest.fileMtimeMs = mtime_ms
+                return PulseRead('unchanged', latest, mtime_ms)
+        # 增量还是回退尾部：增长且缓存完整才增量。
+        incremental = bool(
+            cached is not None
+            and size >= int(cached.get('last_size', 0))
+            and size > int(cached.get('consumed', 0))
+            and (expected_peer_id is None or cached.get('peer_id') in (None, '', expected_peer_id))
+            and int(cached.get('last_size', 0)) > 0
+        )
+        start = int(cached.get('consumed', 0)) if incremental else max(0, size - self.MAX_TAIL_BYTES)
+        try:
+            data = ops.read_bytes(path, start) if size > start else b''
+        except OSError:
+            latest = cached.get('latest') if cached else None
+            return PulseRead('failed', latest, mtime_ms)
+        beat, end_offset = self._parse_latest(data, expected_peer_id)
+        consumed = start + end_offset if end_offset >= 0 else start
+        previous_latest = cached.get('latest') if cached else None
+        previous_seq = int((cached or {}).get('last_seq') or 0)
+        if beat is not None and incremental and previous_seq > 0 and 0 < beat.heartbeatSeq < previous_seq:
+            # 增量区间里出现比已见序号更旧的记录：写者可能截断后重写，回退尾部重定位。
+            tail_start = max(0, size - self.MAX_TAIL_BYTES)
+            try:
+                tail_data = ops.read_bytes(path, tail_start) if size > tail_start else b''
+            except OSError:
+                return PulseRead('failed', previous_latest, mtime_ms)
+            tail_beat, tail_end = self._parse_latest(tail_data, expected_peer_id)
+            if tail_beat is not None:
+                beat, consumed = tail_beat, tail_start + tail_end
+            else:
+                beat, consumed = None, tail_start
+        elif beat is None and incremental:
+            # 增量区间无完整有效行：回退尾部，防半行/损坏后永久卡住。
+            tail_start = max(0, size - self.MAX_TAIL_BYTES)
+            try:
+                tail_data = ops.read_bytes(path, tail_start) if size > tail_start else b''
+            except OSError:
+                return PulseRead('failed', previous_latest, mtime_ms)
+            tail_beat, tail_end = self._parse_latest(tail_data, expected_peer_id)
+            if tail_beat is not None:
+                beat, consumed = tail_beat, tail_start + tail_end
+        latest = beat if beat is not None else previous_latest
+        if latest is not None:
+            latest.fileMtimeMs = mtime_ms
+            if beat is None and previous_latest is not None:
+                latest = previous_latest
+                latest.fileMtimeMs = mtime_ms
+        changed = False
+        if beat is not None:
+            changed = (
+                previous_latest is None
+                or beat.heartbeatSeq != previous_latest.heartbeatSeq
+                or beat.heartbeatAt != previous_latest.heartbeatAt
+                or beat.nodeId != previous_latest.nodeId
+                or beat.pid != previous_latest.pid
+                or beat.startedAt != previous_latest.startedAt
+            )
+        self._store(key, {
+            'path': key,
+            'peer_id': (latest.peerId if latest is not None else (expected_peer_id or '')),
+            'last_size': size,
+            'consumed': consumed,
+            'last_seq': int(latest.heartbeatSeq) if latest is not None else previous_seq,
+            'latest': latest,
+            'mtime_ms': mtime_ms,
+        })
+        if latest is None:
+            return PulseRead('failed', None, mtime_ms)
+        return PulseRead('changed' if changed else 'unchanged', latest, mtime_ms)
+
+
+_DEFAULT_PULSE_CACHE = PulseCache()
+
+
+def read_heartbeat_pulse(peers_dir: str, beat: PeerHeartbeat, *, file_ops=None,
+                         pulse_cache: Optional[PulseCache] = None) -> PulseRead:
+    """读取指定心跳的 pulse 最新记录（返回 ``PulseRead`` 状态）。
+
+    兼容旧调用：传入 ``beat`` 作为基线身份；未注入缓存时使用模块默认缓存。
+    """
+    cache = pulse_cache if pulse_cache is not None else _DEFAULT_PULSE_CACHE
+    path = heartbeat_pulse_path(peers_dir, beat)
+    result = cache.read_path(path, expected_peer_id=beat.peerId, file_ops=file_ops)
+    if result.beat is not None:
+        latest = result.beat
+        if (latest.peerId != beat.peerId or latest.pid != beat.pid
+                or latest.startedAt != beat.startedAt or latest.nodeId != beat.nodeId):
+            # 缓存命中旧身份（旧进程 pulse 仍在）：不当作该身份的新推进。
+            return PulseRead(result.status, beat, result.mtime_ms)
+        return result
+    # 读不到/无完整行：返回基线缓存（与旧行为一致），但状态是 failed/unchanged。
+    return PulseRead(result.status, beat, result.mtime_ms)
+
+
+def cleanup_own_heartbeat_snapshots(peers_dir: str, peer_id: str, *, keep: int = 3,
+                                    file_ops=None) -> list[str]:
+    """清理本机自己 peerId 的 .beat-* 快照，只保留最新 ``keep`` 份。"""
+    ops = file_ops or relay_file_io.default_file_ops
+    removed: list[str] = []
+    own = []
+    beat_pattern = re.compile(rf'^{re.escape(peer_id)}\.beat-\d+-[0-9a-f]+\.beat$')
+    try:
+        with ops.scandir(peers_dir) as entries:
+            for entry in entries:
+                if not beat_pattern.match(entry.name):
+                    continue
+                try:
+                    own.append((ops.stat(entry.path).st_mtime, entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+    own.sort()
+    for _mtime, old in own[:-keep] if keep > 0 else own:
+        try:
+            ops.unlink(old)
+            removed.append(old)
+        except OSError:
+            pass
+    return removed
+
+
+def read_peers(peers_dir: str, *, file_ops=None,
+               pulse_cache: Optional[PulseCache] = None) -> dict[str, PeerHeartbeat]:
+    """读取全部对端心跳；损坏、半截或 peerId 非法的记录一律跳过。
+
+    候选文件 = 稳定 ``.json``、旧版 ``.beat-*`` 与 v2 ``.pulse-<pid>-<gen>``。
+    每轮只做一次目录枚举；pulse 只读增量（由 ``PulseCache`` 判定未变化时
+    不读内容）；最新 pulse 的 mtime 记入 ``fileMtimeMs``，作为首见临时在线
+    与新鲜度的服务端时基。
+    """
+    ops = file_ops or relay_file_io.default_file_ops
+    cache = pulse_cache if pulse_cache is not None else _DEFAULT_PULSE_CACHE
+    peers: dict[str, PeerHeartbeat] = {}
+    stable_versions: dict[str, list] = {}
+    pulse_versions: dict[str, list] = {}
+    try:
+        with ops.scandir(peers_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                kind = ''
+                identity = ''
+                if name.endswith('.json'):
+                    identity = name[:-5]
+                    kind = 'json'
+                else:
+                    match = re.fullmatch(r'(.+)\.beat-\d+-[0-9a-f]+\.beat', name)
+                    if match:
+                        identity = match.group(1)
+                        kind = 'beat'
+                    else:
+                        match = re.fullmatch(r'(.+)\.pulse-\d+-[0-9a-f]{12}', name)
+                        if match:
+                            identity = match.group(1)
+                            kind = 'pulse'
+                if not kind or not valid_peer_id(identity):
+                    continue
+                try:
+                    info = entry.stat()
+                    mtime = info.st_mtime * 1000.0
+                    size = int(getattr(info, 'st_size', 0) or 0)
+                except OSError:
+                    continue
+                if kind == 'pulse':
+                    pulse_versions.setdefault(identity, []).append((mtime, size, entry.path))
+                else:
+                    priority = 0 if kind == 'json' else 1
+                    stable_versions.setdefault(identity, []).append((mtime, priority, entry.path))
+    except OSError:
+        return peers
+    for identity in sorted(set(stable_versions) | set(pulse_versions)):
+        stable_beat = None
+        versions = stable_versions.get(identity) or []
+        if versions:
+            if ops.is_remote(peers_dir):
+                stable_path = peer_heartbeat_path(peers_dir, identity)
+                try:
+                    fresh_mtime = ops.stat(stable_path).st_mtime * 1000.0
+                    versions = [v for v in versions if v[2] != stable_path]
+                    versions.append((fresh_mtime, 0, stable_path))
+                except OSError:
+                    pass
+            for mtime, _priority, path in sorted(versions, reverse=True):
+                data = relay_store.read_json_via(path, ops)
+                if not data:
+                    continue
+                candidate = PeerHeartbeat.from_dict(data)
+                if not valid_peer_id(candidate.peerId) or candidate.peerId != identity:
+                    continue
+                candidate.fileMtimeMs = mtime
+                stable_beat = candidate
+                break
+        pulse_beat = None
+        pulse_read = None
+        pulses = pulse_versions.get(identity) or []
+        if pulses:
+            # 同 peerId 多 pulse 选最新 mtime/size；新身份/缓存缺失时再读内容校验身份。
+            mtime, size, path = sorted(pulses, key=lambda item: (item[0], item[1]),
+                                       reverse=True)[0]
+            pulse_read = cache.read_path(path, expected_peer_id=identity, file_ops=ops,
+                                         stat_meta=(size, mtime))
+            if pulse_read.beat is not None and valid_peer_id(pulse_read.beat.peerId):
+                pulse_beat = pulse_read.beat
+        chosen = None
+        if pulse_beat is not None and stable_beat is not None:
+            if (pulse_read is not None and pulse_read.status == 'changed') or \
+                    float(pulse_beat.fileMtimeMs) >= float(stable_beat.fileMtimeMs):
+                chosen = pulse_beat
+            else:
+                chosen = stable_beat
+        elif pulse_beat is not None:
+            chosen = pulse_beat
+        elif stable_beat is not None:
+            # 稳定 JSON 与 pulse 合并：若 pulse 无完整新记录，仍可用旧稳定刷新基线。
+            chosen = stable_beat
+            if pulse_read is not None and pulse_read.beat is not None:
+                latest = pulse_read.beat
+                if latest.fileMtimeMs > chosen.fileMtimeMs:
+                    latest.fileMtimeMs = max(latest.fileMtimeMs, chosen.fileMtimeMs)
+                    chosen = latest
+        if chosen is None:
+            continue
+        previous = peers.get(chosen.peerId)
+        if previous is None or chosen.fileMtimeMs >= previous.fileMtimeMs:
+            peers[chosen.peerId] = chosen
     return peers
 
 
@@ -470,6 +716,7 @@ def purge_self_heartbeats(
     pid: int,
     started_at: str,
     keep_peer_id: str,
+    file_ops=None,
 ) -> list[str]:
     """删掉**本机自己**旧标识残留的心跳，返回被删掉的标识。
 
@@ -479,8 +726,9 @@ def purge_self_heartbeats(
     原则）。那种残留交给 ``evaluate_health`` 的幽灵过滤在显示层忽略，文件留着无害。
     文件读不到或删不掉（共享目录只读、被占用）都只是失败，不影响启动。
     """
+    ops = file_ops or relay_file_io.default_file_ops
     removed: list[str] = []
-    for peer_id, beat in read_peers(peers_dir).items():
+    for peer_id, beat in read_peers(peers_dir, file_ops=ops).items():
         if peer_id == keep_peer_id:
             continue
         if not is_own_process_leftover(
@@ -489,7 +737,7 @@ def purge_self_heartbeats(
         ):
             continue
         try:
-            os.remove(peer_heartbeat_path(peers_dir, peer_id))
+            ops.unlink(peer_heartbeat_path(peers_dir, peer_id))
             removed.append(peer_id)
         except OSError:
             continue

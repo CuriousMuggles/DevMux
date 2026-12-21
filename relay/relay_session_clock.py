@@ -32,11 +32,16 @@ from typing import Optional
 
 from .relay_constants import (
     CLOCK_JUMP_ALERT_MS,
+    CLOCK_RTT_REJECT_FACTOR,
+    CLOCK_RTT_REJECT_FLOOR_MS,
     CLOCK_SLEW_FLOOR_MS,
     CLOCK_SLEW_RATE_MS_PER_S,
     CLOCK_SOURCE_DIVERGE_MS,
     CLOCK_SYNC_TTL_S,
+    CLOCK_WINDOW_S,
+    CLOCK_WINDOW_SAMPLES,
 )
+from .relay_clock import ClockEstimate
 
 SOURCE_HANDSHAKE = 'handshake'
 SOURCE_MTIME = 'mtime'
@@ -48,6 +53,7 @@ class PeerClock:
     __slots__ = (
         'peer_id', 'offset_ms', 'target_ms', 'measured_mono', 'samples',
         'source', 'rtt_ms', 'best_rtt_ms', 'jumps', 'note', 'mtime_ms',
+        'window', 'degraded', 'epoch', 'resync_pending', 'pending_probe_epoch',
     )
 
     def __init__(self, peer_id: str = '') -> None:
@@ -62,6 +68,12 @@ class PeerClock:
         self.jumps = 0
         self.note = ''
         self.mtime_ms = 0.0         # 心跳 mtime 推导值：只做展示与互证，不参与判定
+        # v2：滑窗样本 [(sample_mono, offset_ms, rtt_ms)]、降级标记、代次纪元。
+        self.window: list = []
+        self.degraded = False
+        self.epoch = 0
+        self.resync_pending = False
+        self.pending_probe_epoch = 0
 
     def age_ms(self, now_mono: Optional[float] = None) -> float:
         if not self.measured_mono:
@@ -87,6 +99,8 @@ class PeerClock:
             'clockMtimeSkewMs': round(self.mtime_ms, 1) if self.mtime_ms else None,
             'clockJumps': self.jumps,
             'clockNote': self.note,
+            'clockEpoch': self.epoch,
+            'clockDegraded': self.degraded,
         }
 
 
@@ -97,24 +111,45 @@ class SessionClock:
                  slew_floor_ms: float = CLOCK_SLEW_FLOOR_MS,
                  jump_alert_ms: float = CLOCK_JUMP_ALERT_MS,
                  sync_ttl_s: float = CLOCK_SYNC_TTL_S,
-                 diverge_ms: float = CLOCK_SOURCE_DIVERGE_MS) -> None:
+                 diverge_ms: float = CLOCK_SOURCE_DIVERGE_MS,
+                 wall_clock=time.time,
+                 monotonic_clock=time.monotonic,
+                 legacy: bool = False) -> None:
         self.slew_rate_ms_per_s = float(slew_rate_ms_per_s)
         self.slew_floor_ms = float(slew_floor_ms)
         self.jump_alert_ms = float(jump_alert_ms)
         self.sync_ttl_s = float(sync_ttl_s)
         self.diverge_ms = float(diverge_ms)
+        self._wall = wall_clock
+        self._mono = monotonic_clock
+        # legacy=True 时保留旧「永久 best_rtt + TTL 归零」规则（clockSyncMode=legacy）。
+        self.legacy = bool(legacy)
         self._clocks: dict[str, PeerClock] = {}
         self._lock = threading.Lock()
 
+    def _now_mono(self, value: Optional[float] = None) -> float:
+        return float(self._mono() if value is None else value)
+
     # --- 观测 ---
     def observe_handshake(self, peer_id: str, offset_ms: float, rtt_ms: float = 0.0,
+                          sample_mono: Optional[float] = None, *,
+                          probe_epoch: Optional[int] = None,
                           now_mono: Optional[float] = None) -> PeerClock:
-        """采纳一次往返测量。调用方负责按 RTT 择优，这里只做单调化。"""
-        return self._observe(peer_id, offset_ms, SOURCE_HANDSHAKE, rtt_ms=rtt_ms,
-                             now_mono=now_mono)
+        """采纳一次往返测量。
+
+        ``sample_mono`` 是该样本四时间戳测量发生时（或完成时）的本机单调钟，
+        重选旧样本时不会把年龄刷新成当前时刻。``probe_epoch`` 非空表示这是
+        携带待提交纪元的握手探针：读完结果后提交纪元并清除 ``resync_pending``。
+        """
+        mono = self._now_mono(sample_mono if sample_mono is not None else now_mono)
+        if self.legacy:
+            return self._observe(peer_id, offset_ms, SOURCE_HANDSHAKE, rtt_ms=rtt_ms,
+                                 now_mono=mono)
+        return self._observe_v2(peer_id, offset_ms, rtt_ms, mono, probe_epoch)
 
     def observe_mtime(self, peer_id: str, offset_ms: float,
-                      now_mono: Optional[float] = None) -> PeerClock:
+                      now_mono: Optional[float] = None,
+                      sample_mono: Optional[float] = None) -> PeerClock:
         """采纳一次心跳 mtime 推导值。
 
         **只用于展示与互证，不参与时效判定**：这种值由共享目录服务器的 mtime 打戳
@@ -135,8 +170,9 @@ class SessionClock:
 
     def _observe(self, peer_id: str, candidate_ms: float, source: str, *,
                  rtt_ms: float = 0.0, now_mono: Optional[float] = None) -> PeerClock:
+        """legacy 规则：永久 best_rtt 拒样 + 单调限速。"""
         peer = str(peer_id or '')
-        now = time.monotonic() if now_mono is None else float(now_mono)
+        now = self._now_mono(now_mono)
         candidate = float(candidate_ms)
         with self._lock:
             clock = self._clocks.get(peer)
@@ -149,6 +185,123 @@ class SessionClock:
                 return clock
             self._apply(clock, candidate, now, source, rtt_ms)
             return clock
+
+    def _observe_v2(self, peer_id: str, offset_ms: float, rtt_ms: float,
+                    sample_mono: float, probe_epoch: Optional[int]) -> PeerClock:
+        """v2 规则：最近 8 样本 / 120s 滑窗，取 RTT 最小样本作当前估计。"""
+        peer = str(peer_id or '')
+        candidate = float(offset_ms)
+        rtt = max(0.0, float(rtt_ms or 0.0))
+        with self._lock:
+            clock = self._clocks.get(peer)
+            if clock is None:
+                clock = self._clocks[peer] = PeerClock(peer)
+            if probe_epoch is not None:
+                # 握手成功读完结果：提交纪元并清 resyncPending（即使样本被拒）。
+                if probe_epoch >= clock.epoch:
+                    clock.epoch = int(probe_epoch)
+                clock.pending_probe_epoch = clock.epoch
+                clock.resync_pending = False
+            window = [
+                item for item in clock.window
+                if sample_mono - item[0] <= CLOCK_WINDOW_S
+            ]
+            window = window[-CLOCK_WINDOW_SAMPLES + 1:]
+            min_rtt = min((item[2] for item in window), default=0.0)
+            reject_limit = max(min_rtt * CLOCK_RTT_REJECT_FACTOR, CLOCK_RTT_REJECT_FLOOR_MS)
+            if window and min_rtt > 0 and rtt > reject_limit:
+                # 相对窗口最小 RTT 明显偏大：单向排队噪声过大，拒收该样本。
+                clock.window = window
+                return clock
+            window.append((sample_mono, candidate, rtt))
+            clock.window = window[-CLOCK_WINDOW_SAMPLES:]
+            best = min(clock.window, key=lambda item: item[2])
+            best_is_new = best[0] == sample_mono and best[1] == candidate and best[2] == rtt
+            same_current = (
+                clock.samples > 0
+                and clock.measured_mono == best[0]
+                and abs(clock.offset_ms - best[1]) < 1e-9
+                and abs(clock.rtt_ms - best[2]) < 1e-9
+            )
+            if not same_current:
+                # 取窗口 RTT 最小样本作为当前估计；重选旧样本时 measured_mono
+                # 保持该样本的测量时刻，不刷新成当前时刻。
+                clock.offset_ms = clock.target_ms = best[1]
+                clock.rtt_ms = best[2]
+                clock.measured_mono = best[0]
+                clock.source = SOURCE_HANDSHAKE
+                clock.note = ''
+            if best_is_new or clock.samples <= 0:
+                # 仅新样本成为当前最优时递增 samples 并恢复 degraded；滑窗
+                # 淘汰旧样本后重选旧样本不伪造成新采纳。
+                clock.samples += 1
+                clock.degraded = False
+            clock.best_rtt_ms = min((item[2] for item in clock.window if item[2] > 0),
+                                    default=clock.best_rtt_ms)
+            clock.resync_pending = False
+            return clock
+
+    def note_local_jump(self, delta_ms: float) -> None:
+        """主控本机墙钟跳变：所有有效估计精确减 J 并置 ``resyncPending``。
+
+        不立即递增纪元（等下一次握手成功提交 probeEpoch）。窗口内历史样本同步
+        平移，避免重选时把跳变前的 offset 重新选回来。
+        """
+        jump = float(delta_ms)
+        with self._lock:
+            for clock in self._clocks.values():
+                if clock.samples <= 0:
+                    continue
+                clock.offset_ms -= jump
+                clock.target_ms -= jump
+                clock.window = [
+                    (item[0], item[1] - jump, item[2]) for item in clock.window
+                ]
+                clock.resync_pending = True
+                clock.note = f'本机时钟跳变 {jump:+.0f}ms，等待重新握手'
+
+    def start_probe(self, peer_id: str) -> int:
+        """返回握手探针应携带的 ``probeEpoch``（当前纪元 + 1，单飞复用）。"""
+        peer = str(peer_id or '')
+        with self._lock:
+            clock = self._clocks.get(peer)
+            if clock is None:
+                clock = self._clocks[peer] = PeerClock(peer)
+            if clock.pending_probe_epoch <= clock.epoch:
+                clock.pending_probe_epoch = clock.epoch + 1
+            return clock.pending_probe_epoch
+
+    def epoch(self, peer_id: str) -> int:
+        clock = self.clock(peer_id)
+        return int(clock.epoch) if clock else 0
+
+    def estimate(self, peer_id: str, now_mono: Optional[float] = None) -> ClockEstimate:
+        """v2 查询：未知/过期/待重同步一律 ``synced=False``、``offset_ms=None``。"""
+        now = self._now_mono(now_mono)
+        with self._lock:
+            clock = self._clocks.get(str(peer_id or ''))
+            if clock is None:
+                return ClockEstimate(None, False, False, 0, '', None)
+            age = clock.age_ms(now) if clock.measured_mono else None
+            ttl_ms = self.sync_ttl_s * 1000.0
+            epoch = int(clock.epoch)
+            if clock.samples <= 0:
+                return ClockEstimate(None, False, False, epoch, clock.source, age)
+            if age is None or age > ttl_ms:
+                clock.degraded = True
+                return ClockEstimate(None, False, True, epoch, clock.source, age)
+            if clock.degraded:
+                return ClockEstimate(None, False, True, epoch, clock.source, age)
+            if clock.resync_pending:
+                return ClockEstimate(None, False, False, epoch, clock.source, age)
+            return ClockEstimate(
+                offset_ms=float(clock.offset_ms),
+                synced=True,
+                degraded=bool(clock.degraded),
+                epoch=epoch,
+                source=clock.source or SOURCE_HANDSHAKE,
+                age_ms=age,
+            )
 
     def _apply(self, clock: PeerClock, candidate: float, now: float,
                source: str, rtt_ms: float) -> None:
@@ -184,9 +337,12 @@ class SessionClock:
 
     # --- 查询 ---
     def offset_ms(self, peer_id: str, now_mono: Optional[float] = None) -> float:
-        """当前采纳的钟差；未测量或已老化时返回 0（退回各机自比的老行为）。"""
+        """legacy 路径使用的钟差；未测量或已老化时返回 0（退回各机自比的老行为）。
+
+        新（auto/v2）路径必须用 :meth:`estimate`，不得使用本方法的 0.0 默认值。
+        """
         clock = self.clock(peer_id)
-        if clock is None or not clock.synced(now_mono, self.sync_ttl_s):
+        if clock is None or not clock.synced(self._now_mono(now_mono), self.sync_ttl_s):
             return 0.0
         return clock.offset_ms
 
@@ -195,16 +351,20 @@ class SessionClock:
             return self._clocks.get(str(peer_id or ''))
 
     def synced(self, peer_id: str, now_mono: Optional[float] = None) -> bool:
+        now = self._now_mono(now_mono)
+        if not self.legacy:
+            return self.estimate(peer_id, now).synced
         clock = self.clock(peer_id)
-        return bool(clock and clock.synced(now_mono, self.sync_ttl_s))
+        return bool(clock and clock.synced(now, self.sync_ttl_s))
 
     def info(self, peer_id: str, now_mono: Optional[float] = None) -> dict:
         clock = self.clock(peer_id)
         if clock is None:
             return {'clockSkewMs': None, 'clockSource': '', 'clockSamples': 0,
                     'clockRttMs': None, 'clockMeasuredAgeMs': None,
-                    'clockSynced': False, 'clockNote': ''}
-        return clock.info(now_mono)
+                    'clockSynced': False, 'clockNote': '', 'clockEpoch': 0,
+                    'clockDegraded': False}
+        return clock.info(self._now_mono(now_mono))
 
     def forget(self, peer_id: str) -> None:
         with self._lock:

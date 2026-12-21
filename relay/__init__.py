@@ -23,6 +23,9 @@ WebSocket，也不直接做文件 IO 之外的任何事，因此可以在本地�
 from __future__ import annotations
 
 from .relay_constants import *  # noqa: F401,F403
+from .relay_file_io import FileOps, default_file_ops  # noqa: F401
+from .relay_clock import *  # noqa: F401,F403
+from .relay_health import OnlineState, PeerOnlineResolver  # noqa: F401
 from .relay_store import *  # noqa: F401,F403
 from .relay_stream import *  # noqa: F401,F403
 from .relay_protocol import *  # noqa: F401,F403
@@ -53,7 +56,23 @@ __all__ = [
     'DEFAULT_ALLOWED_SUBCOMMANDS',
     'DEFAULT_HEARTBEAT_INTERVAL_S',
     'DEFAULT_REQUEST_TTL_S',
+    'ClockAnchor',
+    'ClockAnchorStore',
+    'ClockEstimate',
+    'OnlineState',
+    'PeerOnlineResolver',
+    'PulseCache',
+    'PulseRead',
+    'FileOps',
     'FAST_JOURNAL_MAX_BYTES',
+    'ServerClock',
+    'WallJumpMonitor',
+    'default_file_ops',
+    'valid_clock_epoch',
+    'valid_clock_offset',
+    'PEER_CAPS',
+    'TERMINAL_REASON_CODES',
+    'REASON_RETRYABLE',
     'FEATURE_MESSAGES',
     'FEATURE_PEER_PARTITION',
     'FEATURE_POOL',

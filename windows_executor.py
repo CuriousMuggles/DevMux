@@ -17,6 +17,7 @@ import getpass
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 ID_RE = re.compile(r'^[a-f0-9]{32}$')
 FINAL = {'succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'}
+HISTORY_LIMIT = 512
 ANSI_RE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))')
 
 
@@ -154,12 +155,13 @@ def powershell(shell='powershell'):
 
 
 class WindowsService:
-    def __init__(self, directory, max_active=8):
+    def __init__(self, directory, max_active=8, history_limit=HISTORY_LIMIT):
         self.directory = Path(directory)
         self.lock = threading.RLock()
         self.jobs = {}
         self.sessions = {}
         self.max_active = max_active
+        self.history_limit = int(history_limit)
         self.closed = False
         self._session_stop = threading.Event()
         self._watchdog = None
@@ -174,6 +176,49 @@ class WindowsService:
                     stdout=OutputBuffer(), stderr=OutputBuffer(), tree=None)
             except (OSError, ValueError, KeyError):
                 continue
+        # 升级前已积压超限历史的现场在加载后立即裁剪，无需人工停服归档。
+        self._trim_history()
+
+    def _archive_job(self, info):
+        """移动最旧终态任务的记录与日志；任一移动失败则回滚并保留记录，等待下次重试。"""
+        identifier = info['jobId']
+        stamp = info.get('finishedAt') or info.get('startedAt') or 0
+        try:
+            month = time.strftime('%Y%m', time.localtime(float(stamp)))
+        except (TypeError, ValueError, OSError):
+            month = 'unknown'
+        target_dir = self.directory / 'archive' / month
+        moved = []
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for suffix in ('.stdout', '.stderr', '.json'):
+                source = self.directory / (identifier + suffix)
+                if not source.exists():
+                    continue
+                target = target_dir / source.name
+                os.replace(source, target)
+                moved.append((source, target))
+        except OSError:
+            for source, target in reversed(moved):
+                try:
+                    os.replace(target, source)
+                except OSError:
+                    pass
+            return False
+        return True
+
+    def _trim_history(self):
+        """只淘汰最旧终态任务；运行中任务不计数也不淘汰，历史归档不阻塞新任务。"""
+        with self.lock:
+            finished = sorted((record for record in self.jobs.values()
+                               if record['info']['state'] in FINAL),
+                              key=lambda record: (record['info'].get('finishedAt')
+                                                  or record['info'].get('startedAt') or 0))
+            excess = len(finished) - self.history_limit
+            for record in finished[:max(0, excess)]:
+                if not self._archive_job(record['info']):
+                    break
+                self.jobs.pop(record['info']['jobId'], None)
 
     def _save(self, record):
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -209,8 +254,6 @@ class WindowsService:
                 raise RuntimeError('执行服务已关闭')
             if identifier in self.jobs:
                 return dict(self._owned(identifier, owner)['info'])
-            if len(self.jobs) >= 512:
-                raise RuntimeError('历史任务已达到 512 条，请停用执行服务后归档本机任务目录')
             if sum(r['info']['state'] not in FINAL for r in self.jobs.values()) >= self.max_active:
                 raise RuntimeError('运行任务数已达到上限')
             record = dict(info=dict(jobId=identifier, owner=owner, state='queued',
@@ -319,6 +362,7 @@ class WindowsService:
                 record['stdout'] = OutputBuffer()
                 record['stderr'] = OutputBuffer()
                 self._save(record)
+                self._trim_history()
 
     def _drain(self, record, name):
         path = self.directory / (record['info']['jobId'] + '.' + name)

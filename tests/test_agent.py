@@ -78,6 +78,79 @@ def test_windows(directory):
         service.close()
 
 
+def test_windows_history_archive(directory):
+    """历史超限只归档最旧终态任务：满额不拒绝新任务，运行中任务不淘汰，重启自动裁剪。"""
+    root = Path(directory)
+    history = root / 'history'
+    history.mkdir(parents=True)
+
+    def write_job(number, started=0, finished=None):
+        identifier = f'{number:032x}'
+        info = dict(jobId=identifier, owner='tester', state='succeeded', exitCode=0,
+                    startedAt=started, finishedAt=finished, cwd='', shell='powershell',
+                    account='tester', scriptSha256='0' * 64, error='')
+        (history / (identifier + '.json')).write_text(json.dumps(info), encoding='utf-8')
+        return identifier
+
+    identifiers = [write_job(number, started=number * 100, finished=number * 100 + 1)
+                   for number in range(1, 5)]
+    (history / (identifiers[0] + '.stdout')).write_bytes(b'first')
+    (history / (identifiers[0] + '.stderr')).write_bytes(b'err')
+    service = WindowsService(history, history_limit=2)
+    try:
+        listed = {job['jobId'] for job in service.call('list', {}, 'tester')['jobs']}
+        assert listed == set(identifiers[2:]), listed
+        archived = {path.name for path in (history / 'archive').glob('*/*')}
+        for suffix in ('.json', '.stdout', '.stderr'):
+            assert identifiers[0] + suffix in archived, archived
+        assert identifiers[1] + '.json' in archived, archived
+        assert not (history / (identifiers[0] + '.json')).exists()
+        for action in ('status', 'output'):
+            try:
+                service.call(action, {'jobId': identifiers[0]}, 'tester')
+                raise AssertionError('已归档任务仍可查询')
+            except PermissionError:
+                pass
+        job = service.start({'script': "[Console]::WriteLine('ARCHIVE_OK')"}, 'tester')
+        assert completed(service, job['jobId'])['state'] == 'succeeded'
+        assert 'ARCHIVE_OK' in service.output({'jobId': job['jobId']}, 'tester')['text']
+        assert _wait_until(lambda: {item['jobId'] for item in service.call('list', {}, 'tester')['jobs']}
+                           == {identifiers[3], job['jobId']}, 5), '新任务完成后未归档最旧历史'
+        archived = {path.name for path in (history / 'archive').glob('*/*')}
+        assert identifiers[2] + '.json' in archived, archived
+        restored = WindowsService(history, history_limit=1)
+        try:
+            restored_ids = {item['jobId'] for item in restored.call('list', {}, 'tester')['jobs']}
+            assert restored_ids == {job['jobId']}, restored_ids
+            assert (history / 'archive').is_dir()
+        finally:
+            restored.close()
+    finally:
+        service.close()
+
+    live = root / 'live'
+    live.mkdir()
+    service = WindowsService(live, max_active=2, history_limit=1)
+    try:
+        long_job = service.start({'script': 'Start-Sleep 30', 'timeout': 120}, 'tester')
+        assert _wait_until(lambda: service.status(long_job['jobId'], 'tester')['state'] == 'running', 15)
+        first = service.start({'script': "[Console]::WriteLine('Q1')"}, 'tester')
+        assert completed(service, first['jobId'])['state'] == 'succeeded'
+        second = service.start({'script': "[Console]::WriteLine('Q2')"}, 'tester')
+        assert completed(service, second['jobId'])['state'] == 'succeeded'
+        assert _wait_until(lambda: first['jobId'] not in
+                           {item['jobId'] for item in service.call('list', {}, 'tester')['jobs']}, 5)
+        assert service.status(long_job['jobId'], 'tester')['state'] == 'running', '运行中任务被淘汰'
+        listed = {item['jobId'] for item in service.call('list', {}, 'tester')['jobs']}
+        assert listed == {long_job['jobId'], second['jobId']}, listed
+        archived = {path.name for path in (live / 'archive').glob('*/*')}
+        assert first['jobId'] + '.json' in archived, archived
+        service.cancel(long_job['jobId'], 'tester')
+        assert completed(service, long_job['jobId'])['state'] == 'cancelled'
+    finally:
+        service.close()
+
+
 def test_buffers_and_control():
     buffer = OutputBuffer(20)
     buffer.append('甲乙丙丁'.encode('utf-8'))
@@ -454,6 +527,7 @@ def run():
         test_protocol()
         with tempfile.TemporaryDirectory(prefix='adb-agent-test-', dir=ROOT) as directory:
             test_windows(str(Path(directory)/'windows'))
+            test_windows_history_archive(str(Path(directory)/'windows-archive'))
             test_plaintext_execution(str(Path(directory)/'plain'))
             test_relay(str(Path(directory)/'relay'))
             test_agent_adb(str(Path(directory)/'adb'))

@@ -201,7 +201,6 @@ class XmodemTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): self.call('xmodem-start', **(self.arguments | {'requestId': uuid.uuid4().hex}))
 
     def test_agent_transfer_blocks_gui_takeover_and_closes_only_owner(self):
-        released = self.call('control', generation=self.call('status')['generation'], operation='release')
         agent = self.registry.call('serial','open',{'port':'COM3','requestId':uuid.uuid4().hex},caller='agent')['data']
         task = self.registry.call('serial','xmodem-start',{'sessionId':agent['sessionId'],
             'generation':agent['generation'],'requestId':uuid.uuid4().hex,'direction':'receive'},caller='agent')['data']

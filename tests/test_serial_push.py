@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from tests.test_serial_remote import RemoteTests
+from serial_terminal import SerialLockError
 
 
 class PushTests(RemoteTests):
@@ -131,23 +132,22 @@ class PushTests(RemoteTests):
             self.assertNotIn('queued', result)
             self.assertEqual(result.get('writtenBytes'), 1)
 
-    async def test_legacy_slave_keeps_polling_path(self):
-        # 去掉请求里的持续流协商，等价于旧从机：打开结果不带 serialStreamProtocol。
-        node = self.harness.slave.node
-        original = node._serve_extension_tool
+    async def test_legacy_slave_is_rejected(self):
+        """旧从机不返回写锁协议版本：主控明确报错，不降级回旧行为。"""
+        from relay import Result, STATUS_OK
+        node = self.harness.master.node
+        submit = node.submit
+        legacy = {'success': True, 'output': '', 'data': {'sessionId': 'c' * 32, 'state': 'running',
+            'serialStreamProtocol': 1, 'streamId': 'serial-' + 'c' * 32}}
 
-        def legacy(path, request):
-            (request.payload or {}).pop('serialStreamProtocol', None)
-            return original(path, request)
+        def old_slave(peer, kind, payload=None, **kwargs):
+            if payload and payload.get('tool') == 'serial' and payload.get('action') == 'open':
+                return Result(reqId='legacy', status=STATUS_OK, extra={'data': legacy})
+            return submit(peer, kind, payload=payload, **kwargs)
 
-        node._serve_extension_tool = legacy
-        opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
-        self.assertNotIn('serialPushProtocol', opened)
-        result = await self.gui('write', {'sessionId': opened['sessionId'],
-                                          'generation': opened['generation'],
-                                          'format': 'text', 'data': 'E'})
-        self.assertNotIn('queued', result)
-        self.assertEqual(result.get('writtenBytes'), 1)
+        with patch.object(node, 'submit', side_effect=old_slave):
+            with self.assertRaisesRegex(RuntimeError, '从机版本不匹配'):
+                await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
 
     async def test_broadcast_filters_by_owner(self):
         sent = {'owner': [], 'other': []}
@@ -244,23 +244,25 @@ class PushTests(RemoteTests):
         await self.gui('close', {'sessionId': sid})
 
     async def test_control_change_pushes_state_without_output(self):
-        """外部会话改变控制权时，即使没有串口输出主控也必须推帧刷新界面。"""
+        """外部会话改变写锁持有者时，即使没有串口输出主控也必须推帧刷新界面。"""
         opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
         sid = opened['sessionId']
-        released = await self.gui('control', {'sessionId': sid, 'generation': opened['generation'],
-                                             'operation': 'release'})
-        # 从机本机会话直接接管，不经过 GUI 请求：界面只能靠推送帧得知新代次。
+        # 从机本机会话直接抢占写锁，不经过 GUI 请求：界面只能靠推送帧得知新代次。
         local = self.registry.call('serial', 'open',
                                    {'port': 'COM3', 'requestId': uuid.uuid4().hex},
                                    caller='agent')['data']
         try:
+            taken = self.registry.call('serial', 'control', {
+                'sessionId': local['sessionId'], 'generation': local['generation'],
+                'operation': 'take'}, caller='agent')['data']
             frame = await self.wait_push(
-                lambda item: item.get('controller') == 'agent'
-                and item.get('controlRevision', 0) > released['controlRevision'], timeout=5)
+                lambda item: item.get('writeHolder') == 'agent'
+                and item.get('controlRevision', 0) >= taken['controlRevision'], timeout=5)
             self.assertFalse(frame['writable'])
+            self.assertTrue(frame['writeLocked'])
             self.assertIs(frame.get('inputUncertain'), False)
             self.assertEqual(frame.get('data'), '')
-            self.assertNotEqual(frame['generation'], released['generation'])
+            self.assertNotEqual(frame['generation'], opened['generation'])
         finally:
             self.registry.call('serial', 'close', {'sessionId': local['sessionId']}, caller='agent')
         await self.gui('close', {'sessionId': sid})
@@ -269,44 +271,45 @@ class PushTests(RemoteTests):
         """Agent 交还后主控推帧同步代次，GUI 用新代次接管并可继续输入，全程不锁存。"""
         opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
         sid = opened['sessionId']
-        released = await self.gui('control', {'sessionId': sid, 'generation': opened['generation'],
-                                             'operation': 'release'})
-        self.assertFalse(released['writable'])
-        agent = await self.agent('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
-        claimed = await self.wait_push(
-            lambda item: item.get('controller') == 'agent'
-            and item.get('controlRevision', 0) >= 3, timeout=5)
-        self.assertFalse(claimed['writable'])
-        self.assertNotEqual(claimed['generation'], released['generation'])
-        returned = await self.agent('control', {'sessionId': agent['sessionId'],
-                                                'generation': agent['generation'],
-                                                'operation': 'release'})
-        self.assertFalse(returned['writable'])
-        handed = await self.wait_push(
-            lambda item: item.get('controlRevision', 0) >= 4
-            and item.get('controller') == '', timeout=5)
-        self.assertIs(handed.get('inputUncertain'), False)
-        # 界面只能用推送帧里的新代次发控制请求；旧代次曾导致 control 帧失败并锁死输入。
-        taken = await self.gui('control', {'sessionId': sid, 'generation': handed['generation'],
-                                           'operation': 'take'})
-        self.assertTrue(taken['writable'])
-        result = await self.gui('write', {'sessionId': sid, 'generation': taken['generation'],
-                                          'format': 'text', 'data': 'Z'})
-        self.assertTrue(result.get('queued'))
-        self.assertFalse(self.client(sid).uncertain)
-        self.assertFalse(any(item.get('inputUncertain') is True for item in self.pushes))
+        local = self.registry.call('serial', 'open',
+                                   {'port': 'COM3', 'requestId': uuid.uuid4().hex},
+                                   caller='agent')['data']
+        try:
+            taken = self.registry.call('serial', 'control', {
+                'sessionId': local['sessionId'], 'generation': local['generation'],
+                'operation': 'take'}, caller='agent')['data']
+            claimed = await self.wait_push(
+                lambda item: item.get('writeHolder') == 'agent'
+                and item.get('controlRevision', 0) >= taken['controlRevision'], timeout=5)
+            self.assertFalse(claimed['writable'])
+            self.assertEqual(claimed['generation'], taken['generation'])
+            released = self.registry.call('serial', 'control', {
+                'sessionId': local['sessionId'], 'generation': taken['generation'],
+                'operation': 'release'}, caller='agent')['data']
+            handed = await self.wait_push(
+                lambda item: item.get('writeHolder') == '' and item.get('writable')
+                and item.get('controlRevision', 0) >= released['controlRevision'], timeout=5)
+            self.assertIs(handed.get('inputUncertain'), False)
+            # 界面只能用推送帧里的新代次发控制请求；旧代次曾导致 control 帧失败并锁死输入。
+            control = await self.gui('control', {'sessionId': sid, 'generation': handed['generation'],
+                                                  'operation': 'take'})
+            self.assertTrue(control['writable'])
+            self.assertEqual(control['writeHolder'], 'gui')
+            result = await self.gui('write', {'sessionId': sid, 'generation': control['generation'],
+                                              'format': 'text', 'data': 'Z'})
+            self.assertTrue(result.get('queued'))
+            self.assertFalse(self.client(sid).uncertain)
+            self.assertFalse(any(item.get('inputUncertain') is True for item in self.pushes))
+        finally:
+            self.registry.call('serial', 'close', {'sessionId': local['sessionId']}, caller='agent')
         await self.gui('close', {'sessionId': sid})
-        await self.agent('close', {'sessionId': agent['sessionId']})
 
     async def test_control_failure_does_not_latch_input(self):
         """control 被拒没有物理副作用：不锁存输入，也不把界面标记为结果待确认。"""
         opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
         sid = opened['sessionId']
-        released = await self.gui('control', {'sessionId': sid, 'generation': opened['generation'],
-                                              'operation': 'release'})
-        self.assertFalse(released.get('writable'))
-        # 已交还后再交还：主控会先用从机最新代次覆盖，故这不是过期代次失败，
-        # 而是从机明确拒绝「当前接入没有输入权」的无副作用 control 失败。
+        # 无锁时交还：主控会先用从机最新代次覆盖，故这不是过期代次失败，
+        # 而是从机明确拒绝「当前接入没有写锁」的无副作用 control 失败。
         with self.assertRaises(Exception) as denied:
             await self.gui('control', {'sessionId': sid, 'generation': 'stale-generation',
                                        'operation': 'release'})
@@ -314,7 +317,7 @@ class PushTests(RemoteTests):
                          '控制权被拒不应触发界面 pauseInput')
         client = self.client(sid)
         deadline = time.time() + 3
-        while time.time() < deadline and client.meta.get('ackSeq', 0) < 2:
+        while time.time() < deadline and client.meta.get('ackSeq', 0) < 1:
             await asyncio.sleep(.02)
         self.assertFalse(client.uncertain, 'control 帧失败不得按写入失败锁存')
         result = await self.gui('write', {'sessionId': sid, 'generation': client.meta['generation'],
@@ -328,24 +331,22 @@ class PushTests(RemoteTests):
         opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
         sid = opened['sessionId']
         client = self.client(sid)
-        released = await self.gui('control', {'sessionId': sid, 'generation': opened['generation'],
-                                              'operation': 'release'})
         previous = dict(client.meta)
         read_meta = client.channel.read_meta
 
         def skip_intermediate_receipt(**kwargs):
             meta = read_meta(**kwargs)
-            return previous if meta and meta.get('ackSeq') == 2 else meta
+            return previous if meta and meta.get('ackSeq') == 1 else meta
 
         with patch.object(client.channel, 'read_meta', side_effect=skip_intermediate_receipt):
             await self.gui('write', {'sessionId': sid, 'generation': 'stale', 'data': 'X'})
-            with self.assertRaisesRegex(Exception, '当前接入没有输入权'):
-                await self.gui('control', {'sessionId': sid, 'generation': released['generation'],
+            with self.assertRaisesRegex(Exception, '当前接入没有写锁'):
+                await self.gui('control', {'sessionId': sid, 'generation': previous['generation'],
                                            'operation': 'release'})
             frame = await self.wait_push(lambda item: item.get('inputUncertain') is True)
-            self.assertEqual(frame['ackSeq'], 3)
-            self.assertEqual(frame['failedSeq'], 3)
-            self.assertEqual(frame['failedWriteSeq'], 2)
+            self.assertEqual(frame['ackSeq'], 2)
+            self.assertEqual(frame['failedSeq'], 2)
+            self.assertEqual(frame['failedWriteSeq'], 1)
         self.assertEqual(client.uncertain_reason, 'failed')
         self.assertEqual(self.slave_ports[0][2].writes, [])
         await self.gui('close', {'sessionId': sid})
@@ -354,8 +355,6 @@ class PushTests(RemoteTests):
         opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
         sid = opened['sessionId']
         client = self.client(sid)
-        released = await self.gui('control', {'sessionId': sid, 'generation': opened['generation'],
-                                              'operation': 'release'})
         previous = dict(client.meta)
         read_meta = client.channel.read_meta
 
@@ -364,62 +363,91 @@ class PushTests(RemoteTests):
                 return previous
             return read_meta(**kwargs)
 
-        with patch.object(client.channel, 'read_meta', side_effect=hold_push_poll):
-            agent = await self.agent('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
-            with self.assertRaisesRegex(Exception, '当前接入没有输入权'):
-                await self.gui('control', {'sessionId': sid, 'generation': released['generation'],
-                                           'operation': 'release'})
-            frame = await self.wait_push(lambda item: item.get('controller') == 'agent')
-            self.assertGreater(frame['controlRevision'], released['controlRevision'])
-            self.assertEqual(frame.get('data'), '')
-            self.assertFalse(frame['inputUncertain'])
+        local = self.registry.call('serial', 'open',
+                                   {'port': 'COM3', 'requestId': uuid.uuid4().hex},
+                                   caller='agent')['data']
+        try:
+            taken = self.registry.call('serial', 'control', {
+                'sessionId': local['sessionId'], 'generation': local['generation'],
+                'operation': 'take'}, caller='agent')['data']
+            await self.wait_push(lambda item: item.get('writeHolder') == 'agent'
+                                 and item.get('controlRevision') == taken['controlRevision'], timeout=5)
+            with patch.object(client.channel, 'read_meta', side_effect=hold_push_poll):
+                with self.assertRaisesRegex(Exception, '当前接入没有写锁'):
+                    await self.gui('control', {'sessionId': sid, 'generation': previous['generation'],
+                                               'operation': 'release'})
+                frame = await self.wait_push(lambda item: item.get('writeHolder') == 'agent')
+                self.assertGreater(frame['controlRevision'], previous['controlRevision'])
+                self.assertEqual(frame['generation'], taken['generation'])
+                self.assertEqual(frame.get('data'), '')
+                self.assertFalse(frame['inputUncertain'])
+        finally:
+            self.registry.call('serial', 'close', {'sessionId': local['sessionId']}, caller='agent')
         await self.gui('close', {'sessionId': sid})
-        await self.agent('close', {'sessionId': agent['sessionId']})
 
     async def test_control_uses_latest_generation_when_frontend_stale(self):
         """前端代次过期时，control 必须用从机最新代次覆盖并成功，不报「控制代次已变化」。"""
         opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
         sid = opened['sessionId']
-        await self.gui('control', {'sessionId': sid, 'generation': opened['generation'],
-                                   'operation': 'release'})
-        agent = await self.agent('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
-        await self.wait_push(lambda item: item.get('controlRevision') == 3, timeout=5)
-        # 界面停留在「交还响应」的旧代次，用户直接点「接管」。
-        taken = await self.gui('control', {'sessionId': sid,
-                                           'generation': opened['generation'],
-                                           'operation': 'take'})
-        self.assertTrue(taken.get('writable'))
-        self.assertFalse(self.client(sid).uncertain)
+        local = self.registry.call('serial', 'open',
+                                   {'port': 'COM3', 'requestId': uuid.uuid4().hex},
+                                   caller='agent')['data']
+        try:
+            taken = self.registry.call('serial', 'control', {
+                'sessionId': local['sessionId'], 'generation': local['generation'],
+                'operation': 'take'}, caller='agent')['data']
+            await self.wait_push(lambda item: item.get('writeHolder') == 'agent'
+                                 and item.get('controlRevision') == taken['controlRevision'], timeout=5)
+            # 界面停留在「打开响应」的旧代次，用户直接点「接管」。
+            control = await self.gui('control', {'sessionId': sid,
+                                                  'generation': opened['generation'],
+                                                  'operation': 'take'})
+            self.assertTrue(control.get('writable'))
+            self.assertEqual(control['writeHolder'], 'gui')
+            self.assertFalse(self.client(sid).uncertain)
+        finally:
+            self.registry.call('serial', 'close', {'sessionId': local['sessionId']}, caller='agent')
         await self.gui('close', {'sessionId': sid})
-        await self.agent('close', {'sessionId': agent['sessionId']})
 
-    async def test_control_take_clears_latch_without_agent_release(self):
-        """抢输被锁后 Agent 不归还：GUI 自己点「接管」必须解锁、推解除帧、可继续输入。"""
+    async def test_locked_gui_write_rejected_then_takeover_succeeds(self):
+        """Agent 持锁时 GUI 写入同步拒绝并携带结构化 lock；点「接管」后立即恢复可写。"""
         opened = await self.gui('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
         sid = opened['sessionId']
         client = self.client(sid)
-        await self.gui('control', {'sessionId': sid, 'generation': opened['generation'],
-                                   'operation': 'release'})
-        agent = await self.agent('open', {'port': 'COM3', 'requestId': uuid.uuid4().hex})
-        await self.wait_push(lambda item: item.get('controlRevision') == 3, timeout=5)
-        # 前端推帧未到时带旧代次输入，write 被拒并锁存。
-        await self.gui('write', {'sessionId': sid, 'generation': opened['generation'],
-                                 'format': 'text', 'data': 'X'})
-        await self.wait_push(lambda item: item.get('inputUncertain') is True, timeout=5)
-        self.assertTrue(client.uncertain)
-        # Agent 不归还，用户直接点「接管」（前端按钮必须仍可点、enqueue 不得丢弃）。
-        taken = await self.gui('control', {'sessionId': sid,
-                                           'generation': client.meta['generation'],
-                                           'operation': 'take'})
-        self.assertTrue(taken.get('writable'))
-        self.assertFalse(client.uncertain)
-        await self.wait_push(lambda item: item.get('inputUncertain') is False
-                             and item.get('controlRevision') == taken['controlRevision'])
-        result = await self.gui('write', {'sessionId': sid, 'generation': taken['generation'],
-                                          'format': 'text', 'data': 'Y'})
-        self.assertTrue(result.get('queued'))
+        local = self.registry.call('serial', 'open',
+                                   {'port': 'COM3', 'requestId': uuid.uuid4().hex},
+                                   caller='agent')['data']
+        try:
+            taken = self.registry.call('serial', 'control', {
+                'sessionId': local['sessionId'], 'generation': local['generation'],
+                'operation': 'take'}, caller='agent')['data']
+            await self.wait_push(lambda item: item.get('writeHolder') == 'agent'
+                                 and item.get('controlRevision') == taken['controlRevision'], timeout=5)
+            with self.assertRaises(SerialLockError) as denied:
+                await self.gui('write', {'sessionId': sid, 'generation': taken['generation'],
+                                         'format': 'text', 'data': 'X'})
+            self.assertEqual(denied.exception.holder, 'agent')
+            self.assertEqual(denied.exception.lock_fields()['code'], 'write-locked')
+            self.assertGreater(denied.exception.lock_fields()['retryAfterMs'], 0)
+            self.assertFalse(client.uncertain, '写锁冲突不是结果未确认，不应锁存输入')
+            self.assertEqual(self.slave_ports[0][2].writes, [])
+            # Agent 不归还，用户直接点「接管」立即抢占，随后可继续输入。
+            control = await self.gui('control', {'sessionId': sid,
+                                                  'generation': client.meta['generation'],
+                                                  'operation': 'take'})
+            self.assertTrue(control['writable'])
+            self.assertEqual(control['writeHolder'], 'gui')
+            self.assertFalse(client.uncertain)
+            result = await self.gui('write', {'sessionId': sid, 'generation': control['generation'],
+                                              'format': 'text', 'data': 'Y'})
+            self.assertTrue(result.get('queued'))
+            deadline = time.time() + 3
+            while time.time() < deadline and b'Y' not in self.slave_ports[0][2].writes:
+                await asyncio.sleep(.02)
+            self.assertEqual(self.slave_ports[0][2].writes, [b'Y'])
+        finally:
+            self.registry.call('serial', 'close', {'sessionId': local['sessionId']}, caller='agent')
         await self.gui('close', {'sessionId': sid})
-        await self.agent('close', {'sessionId': agent['sessionId']})
 
     async def test_control_revision_clears_failed_latch(self):
         """控制权推进是权威状态边界：真失败锁存应复位、推解除帧，且不重放旧输入。"""
@@ -431,10 +459,11 @@ class PushTests(RemoteTests):
         await self.wait_push(lambda item: item.get('inputUncertain') is True)
         self.assertEqual(client.uncertain_reason, 'failed')
         before = len(self.pushes)
-        released = await self.gui('control', {'sessionId': sid,
-                                              'generation': client.meta['generation'],
-                                              'operation': 'release'})
-        self.assertFalse(released['writable'])
+        taken = await self.gui('control', {'sessionId': sid,
+                                           'generation': client.meta['generation'],
+                                           'operation': 'take'})
+        self.assertTrue(taken['writable'])
+        self.assertEqual(taken['writeHolder'], 'gui')
         deadline = time.time() + 5
         while time.time() < deadline and not any(
                 item.get('inputUncertain') is False for item in self.pushes[before:]):
@@ -442,9 +471,6 @@ class PushTests(RemoteTests):
         self.assertTrue(any(item.get('inputUncertain') is False for item in self.pushes[before:]),
                         '控制权推进后未推送解除帧')
         self.assertFalse(client.uncertain)
-        taken = await self.gui('control', {'sessionId': sid, 'generation': released['generation'],
-                                           'operation': 'take'})
-        self.assertTrue(taken['writable'])
         result = await self.gui('write', {'sessionId': sid, 'generation': taken['generation'],
                                           'format': 'text', 'data': 'Y'})
         self.assertTrue(result.get('queued'))
@@ -471,12 +497,12 @@ _OWN_TESTS = (
     'test_control_failure_preserves_unobserved_write_failure',
     'test_rejected_control_still_pushes_new_revision',
     'test_control_uses_latest_generation_when_frontend_stale',
-    'test_control_take_clears_latch_without_agent_release',
+    'test_locked_gui_write_rejected_then_takeover_succeeds',
     'test_control_revision_clears_failed_latch',
     'test_recording_is_fed_by_push',
     'test_close_stops_reader_thread',
     'test_env_switch_disables_push',
-    'test_legacy_slave_keeps_polling_path',
+    'test_legacy_slave_is_rejected',
     'test_broadcast_filters_by_owner',
 )
 

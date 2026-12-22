@@ -92,8 +92,12 @@ def run():
             with patch.object(os, 'scandir', side_effect=old_attributes), \
                  patch.object(relay_file_io, 'is_remote', return_value=True):
                 native_beat = relay.read_peers(str(peers_dir))['slave']
+                # 断言只要求「报告的 mtime 来自当前文件的原生句柄」，不绑定具体哪一个
+                # 心跳文件：pulse 与稳定路径/快照的写入相隔几毫秒，拿固定文件比会随
+                # 时序抖动误报；陈旧目录属性会差 20 秒，仍然能区分。
+                current = [item.stat().st_mtime * 1000 for item in peers_dir.iterdir()]
                 check('目录元数据滞后20秒时仍从原生句柄取得最新心跳',
-                      abs(native_beat.fileMtimeMs - Path(relay.heartbeat_pulse_path(str(peers_dir), fresh)).stat().st_mtime * 1000) < 1)
+                      any(abs(native_beat.fileMtimeMs - value) < 1 for value in current))
             other = relay.PeerHeartbeat(peerId='slave', role='slave', pid=222, devices=[{'key': 'other'}])
             relay.write_heartbeat(str(peers_dir), other, snapshot=True)
             relay.write_heartbeat(str(peers_dir), fresh, snapshot=True)

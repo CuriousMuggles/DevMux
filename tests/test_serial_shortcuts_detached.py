@@ -145,6 +145,9 @@ def run():
   try:
    with patch.dict(os.environ,{'RELAY_CONFIG':str(runtime/'relay.json'),'ADB_AGENT_RUNTIME_DIR':str(runtime/'runtime'),'ADB_MANAGER_NO_LOCAL_DEVICES':'1'}),patch.object(server,'ADBWorker',_FakeWorker),patch('serial_terminal.SerialService',side_effect=lambda path, *, config_storage=None:service(path, config_storage=config_storage)[0]),patch.object(server.ManagerServer,'_commands_path',return_value=str(runtime/'commands.json')):
     manager=server.ManagerServer();manager.serial=fake;manager.extension_tools.services['serial']=fake
+    # 页面启动会触发插件更新检查，联网拉清单期间会占住 WS 消息循环；
+    # 隔离它，避免网络状况把本用例的等待预算耗尽。
+    manager.plugin_updater.check=lambda force=False:{'updates':[],'blocked':[],'checkedAt':None,'source':None}
     failures=[]
     def serve():
      try:asyncio.run(manager.run())

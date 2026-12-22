@@ -251,7 +251,7 @@ class AgentAPI:
                 raise PermissionError('从机终端已收回输入权')
         return dict(sessionId=identifier, state='running')
 
-    async def call(self, name, args):
+    async def call(self, name, args, connection=''):
         validate(name, args)
         if name == 'plugins_manage':
             action = args['action']
@@ -267,7 +267,7 @@ class AgentAPI:
             return await self.manager._run_blocking(manage)
         if name in ('extensions_list', 'extension_capabilities', 'extension_call'):
             from agent_extensions import invoke
-            return await invoke(self, name, args)
+            return await invoke(self, name, args, connection=connection)
         if name == 'targets_list':
             return {'targets': self.targets()}
         if name == 'target_status':

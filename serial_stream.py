@@ -1,5 +1,5 @@
 """串口持续流：字节与游标无损，逐帧授权，输入回执不走请求目录。"""
-from tool_errors import RemoteToolError
+from tool_errors import RemoteToolError, lock_fields
 import base64
 import json
 import os
@@ -7,9 +7,11 @@ import threading
 import time
 
 import relay
-from serial_terminal import input_bytes
+from serial_terminal import SerialGenerationError, SerialLockError, input_bytes
 
 ACK_WAIT_SECONDS = 10
+# 发布 meta 时排除的易变字段：writeRetryAfterMs 只在状态变化写盘时刷新，避免每轮都写。
+VOLATILE_FIELDS = ('data', 'nextCursor', 'droppedBytes', 'hasMore', 'writtenBytes', 'writeRetryAfterMs')
 
 
 def ack_deadline_seconds(byte_count, delay_ms=0, baudrate=0):
@@ -54,7 +56,8 @@ class SlaveSerialStream:
         self.owner=node._extension_owner(request,check_expiry=False)
         beat=node._peers.get(request.peer);self.source_started=beat.startedAt if beat else ''
         self.channel=node.queue.stream('serial-'+self.identifier)
-        self.stop_flag=threading.Event();self.meta=dict(opened,ackSeq=0,ackSuccess=True,ackError='',failedWriteSeq=0)
+        self.stop_flag=threading.Event();self.meta=dict(opened,ackSeq=0,ackSuccess=True,ackError='',failedWriteSeq=0,
+            ackErrorCode='',ackHolder='',ackRetryAfterMs=0,ackGeneration='')
         self.first=opened.get('firstCursor',0)
         self.channel.write_meta(self.meta,in_place=True)
         self.thread=threading.Thread(target=self.pump,daemon=True,name='serial-stream')
@@ -68,16 +71,17 @@ class SlaveSerialStream:
             raise PermissionError('主控启动身份已变化，请重新打开串口')
         return self.node._extension_owner(self.request,check_expiry=False)
 
-    def call(self,action,args):
+    def call(self,action,args,connection=''):
         if not isinstance(args,dict) or 'sessionId' in args:
             raise ValueError('串口流参数不能指定接入身份')
         return self.node.extension_tools.call('serial',action,{**args,'sessionId':self.identifier},
-            remote=True,authorize=self.authorize,caller=self.caller)['data']
+            remote=True,authorize=self.authorize,caller=self.caller,connection=connection)['data']
 
     def publish(self,data):
-        updated={**self.meta,**{key:value for key,value in data.items() if key not in (
-            'data','nextCursor','droppedBytes','hasMore','writtenBytes')}}
+        updated={**self.meta,**{key:value for key,value in data.items() if key not in VOLATILE_FIELDS}}
         if updated!=self.meta:
+            # 发布时刻的剩余租约随状态一并落盘，主控据此折算本地剩余时间。
+            updated['writeRetryAfterMs']=data.get('writeRetryAfterMs',updated.get('writeRetryAfterMs',0))
             self.meta=updated;self.channel.write_meta(self.meta,in_place=True)
 
     def pump(self):
@@ -99,16 +103,26 @@ class SlaveSerialStream:
                     if type(seq) is not int or seq!=sequence+1:raise RuntimeError('串口输入序号不连续，拒绝重放')
                     sequence=seq
                     if operation not in ('write','control','close'):raise ValueError('未知串口流操作')
+                    connection=message.get('connection') if isinstance(message.get('connection'),str) else ''
                     try:
-                        data=self.call(operation,message.get('args') or {})
-                        self.meta.update(ackSeq=seq,ackSuccess=True,ackError='',ackBytes=data.get('writtenBytes',0))
+                        data=self.call(operation,message.get('args') or {},connection)
+                        self.meta.update(ackSeq=seq,ackSuccess=True,ackError='',ackBytes=data.get('writtenBytes',0),
+                            ackErrorCode='',ackHolder='',ackRetryAfterMs=0,ackGeneration='')
                         self.publish(data)
                         # 输入回执必须发布，即使控制状态没有变化。
                         self.channel.write_meta(self.meta,in_place=True)
                     except Exception as exc:
-                        # 保留旧版主控读取的 failedSeq，并单独记住写入失败。
+                        fields=lock_fields(exc) or {}
+                        generation=fields.get('generation','')
+                        code=fields.get('code','')
+                        if not code:
+                            stale=getattr(exc,'generation','')
+                            if isinstance(stale,str) and stale:
+                                code='generation-stale';generation=stale
                         self.meta.update(ackSeq=seq,ackSuccess=False,ackError=str(exc),ackBytes=0,
-                            failedSeq=seq,failedError=str(exc))
+                            failedSeq=seq,failedError=str(exc),
+                            ackErrorCode=code,ackHolder=fields.get('holder',''),
+                            ackRetryAfterMs=fields.get('retryAfterMs',0),ackGeneration=generation)
                         if operation=='write':self.meta['failedWriteSeq']=seq
                         self.channel.write_meta(self.meta,in_place=True)
                     if operation=='write':wrote=True
@@ -146,10 +160,11 @@ class SlaveSerialStream:
 
 
 class MasterSerialStream:
-    PUSH_STATE_KEYS=('controlRevision','writable','controller','generation')
+    PUSH_STATE_KEYS=('controlRevision','writable','writeHolder','generation')
 
-    def __init__(self,node,peer,opened,caller,push=False,sink=None):
+    def __init__(self,node,peer,opened,caller,push=False,sink=None,connection=''):
         self.node,self.peer,self.caller=node,peer,caller
+        self.connection=connection or ''
         self.identifier=opened['sessionId'];self.binding=self.current_binding()
         self.channel=node._stream_queue(peer).stream('serial-'+self.identifier)
         self.tail=self.channel.output_tail();self.buffer=ByteBuffer(opened.get('firstCursor',0))
@@ -165,6 +180,8 @@ class MasterSerialStream:
         self.pending_acks={}
         self.pushed_state=tuple(opened.get(key) for key in self.PUSH_STATE_KEYS)+(False,)
         self.last_activity=time.monotonic();self.last_input=0.0
+        # 新开流 10 秒内使用 20ms 快节拍，覆盖「打开后设备静默数秒才输出」的场景。
+        self.fast_until=time.monotonic()+10.0
 
     @property
     def key(self):
@@ -217,8 +234,8 @@ class MasterSerialStream:
                         self.uncertain_reason=''
             if self.push:
                 self._check_acks(now)
-            self.next_meta=now+(.075 if not self.push else (
-                .1 if self.pending_acks else .3))
+            # 空闲节拍由 300ms 下调为 100ms：降低静默期后首帧输出延迟。
+            self.next_meta=now+(.075 if not self.push else .1)
             return self.meta
 
     def _check_acks(self,now):
@@ -299,7 +316,7 @@ class MasterSerialStream:
                 # Event.wait 的小超时在 Windows 会被量化到 ~15.6ms；短节拍用 sleep，长空闲才等唤醒。
                 if received or self.pending_acks or time.monotonic()-self.last_input<.5:
                     time.sleep(.01)
-                elif time.monotonic()-self.last_activity<1:
+                elif time.monotonic()-self.last_activity<1 or time.monotonic()<self.fast_until:
                     time.sleep(.02)
                 else:
                     self.wake_event.wait(max(0.0,self.next_meta-time.monotonic()))
@@ -307,15 +324,31 @@ class MasterSerialStream:
             with self.state_lock:
                 if self.pending_acks:self.uncertain_reason='failed'
                 self.pending_acks.clear()
-                self.meta=dict(self.meta,state='closed',closed=True,writable=False,error=str(exc))
+                self.meta=dict(self.meta,state='closed',closed=True,writable=False,writeLocked=False,
+                    writeHolder='',error=str(exc))
             self.publish(error=str(exc))
         finally:
             self.thread=None
 
     def _append(self,message):
+        if self.connection and 'connection' not in message:
+            message=dict(message,connection=self.connection)
         if not self.channel.input_writer().append(json.dumps(message,ensure_ascii=False).encode('utf-8')+b'\n'):
             raise OSError('串口输入流不可写')
         self.next_keepalive=time.monotonic()+20
+
+    def lock_conflict(self):
+        """读取最新 meta 后判断写锁是否被其他接入持有；冲突返回 SerialLockError。"""
+        meta=self.update_meta()
+        if not meta.get('writeLocked'):
+            return None
+        holder=meta.get('writeHolder','')
+        label='GUI' if holder=='gui' else 'Agent' if holder=='agent' else '其他接入'
+        remaining=int(meta.get('writeRetryAfterMs') or 0)
+        seconds=max(1,(remaining+999)//1000)
+        return SerialLockError(
+            f'串口写锁由 {label} 持有，约 {seconds} 秒后可写；可显式接管立即抢占',
+            holder=holder,retry_after_ms=remaining,generation=meta.get('generation',''))
 
     def read(self,args):
         self.check()
@@ -359,12 +392,22 @@ class MasterSerialStream:
                 # 手动切换使用最新代次，写入仍校验调用者提供的代次。
                 self.update_meta()
                 self.wake_event.set()
+            conflict=None
+            if action=='write':
+                # 前一次输入结果未确认时保持锁存：先不刷新状态，直接拒绝继续输入。
+                with self.state_lock:
+                    if self.uncertain:
+                        raise RemoteToolError('前一次输入结果未确认，请关闭后重新打开',uncertain=True)
+                # 推送模式下入队即返回 queued；入队前必须同步预检写锁，冲突当场拒绝。
+                conflict=self.lock_conflict()
             with self.state_lock:
                 if self.meta.get('closed') or self.meta['state']!='running':
                     if action=='close':return dict(self.meta,closed=True,state='closed')
                     raise RuntimeError(self.meta.get('error') or '串口流已结束')
                 if self.uncertain and action!='close' and not (self.push and action=='control'):
                     raise RemoteToolError('前一次输入结果未确认，请关闭后重新打开',uncertain=True)
+                if conflict is not None:
+                    raise conflict
                 if self.push and action=='control' and self.meta.get('generation'):
                     arguments['generation']=self.meta['generation']
                 sequence=self.sequence+1
@@ -389,11 +432,11 @@ class MasterSerialStream:
                     meta=self.update_meta()
                     if meta.get('ackSeq')==sequence:
                         if not meta.get('ackSuccess'):
-                            raise RemoteToolError(meta.get('ackError') or '串口输入被拒绝')
+                            raise self._ack_error(meta)
                         return dict(meta,writtenBytes=meta.get('ackBytes',0))
                     if meta.get('closed'):break
                     time.sleep(.01)
-            except RemoteToolError:
+            except (RemoteToolError, SerialLockError, SerialGenerationError):
                 raise
             except Exception as exc:
                 cause=exc
@@ -404,3 +447,13 @@ class MasterSerialStream:
             with self.state_lock:
                 self.uncertain_reason='timeout'
             raise RemoteToolError('串口输入回执未确认，禁止自动重发',uncertain=True) from cause
+
+    @staticmethod
+    def _ack_error(meta):
+        message=meta.get('ackError') or '串口输入被拒绝'
+        if meta.get('ackErrorCode')=='write-locked':
+            return SerialLockError(message,holder=meta.get('ackHolder',''),
+                retry_after_ms=meta.get('ackRetryAfterMs',0),generation=meta.get('ackGeneration',''))
+        if meta.get('ackErrorCode')=='generation-stale':
+            return SerialGenerationError(message,meta.get('ackGeneration',''))
+        return RemoteToolError(message)

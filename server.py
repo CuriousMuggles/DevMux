@@ -56,6 +56,7 @@ import subprocess
 import shutil
 import tempfile
 from app_version import APP_VERSION, APP_TITLE
+from tool_errors import lock_fields
 from native_dialogs import _FileDialog
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional, Set
@@ -999,7 +1000,58 @@ class ManagerServer(AdbServiceMixin):
             await self._run_blocking(self.desktop_terminals.close_all,ws)
             log('WS', f'client disconnected {ws.remote_address}')
 
+    @staticmethod
+    def _track_agent_serial(sessions, request, data):
+        """记录本 Agent 连接触及的串口接入，断连时只释放这些接入的写锁。"""
+        if not isinstance(request, dict) or request.get('name') != 'extension_call':
+            return
+        arguments = request.get('arguments') or {}
+        if not isinstance(arguments, dict) or arguments.get('tool') != 'serial':
+            return
+        action = arguments.get('action')
+        if action not in ('open', 'read', 'write', 'control', 'status', 'configure', 'close'):
+            return
+        result = data if isinstance(data, dict) else {}
+        view = result.get('data') if isinstance(result.get('data'), dict) else {}
+        session_id = view.get('sessionId') or arguments.get('sessionId')
+        if not isinstance(session_id, str) or not session_id or not result.get('success'):
+            return
+        target = str(result.get('target') or arguments.get('target') or 'computer:local')
+        local = target == 'computer:local'
+        node_id = '' if local else target.split(':', 1)[1]
+        if action == 'close':
+            sessions.discard((local, node_id, session_id))
+        else:
+            sessions.add((local, node_id, session_id))
+
+    def _release_agent_serial(self, local, node_id, session_id, connection):
+        """仅释放该 Agent 连接自己持有的写锁；不关闭接入、不释放物理串口。"""
+        if local:
+            service = getattr(self.extension_tools, 'services', {}).get('serial')
+            if service is None or not hasattr(service, 'release_write_lock'):
+                return
+            service.release_write_lock(session_id, connection=connection)
+            return
+        controller = self.relay
+        client = (getattr(controller, '_serial_clients', None) or {}).get((node_id, session_id, 'agent'))
+        if client is not None:
+            try:
+                client.update_meta()
+            except Exception:
+                return
+            # 接入已结束、结果未确认或锁已不归本接入时无需发送释放帧。
+            if client.meta.get('closed') or client.uncertain:
+                return
+            if client.meta.get('writeHolder') != 'agent' or client.meta.get('writeLocked'):
+                return
+        from extension_tools import remote_call
+        remote_call(controller, node_id, 'serial', 'control',
+                    {'sessionId': session_id, 'operation': 'release'},
+                    caller='agent', connection=connection)
+
     async def _agent_handler(self, ws):
+        connection = uuid.uuid4().hex
+        serial_sessions = set()
         try:
             # 浏览器不能使用 stdio 客户端的令牌接口，避免跨站读取本地凭据。
             if ws.request.headers.get('Origin'):
@@ -1017,7 +1069,9 @@ class ManagerServer(AdbServiceMixin):
                     request = json.loads(raw)
                     if not isinstance(request, dict) or request.get('type') != 'agent-call':
                         raise ValueError('Agent 请求格式无效')
-                    data = await self.agent.call(request.get('name'), request.get('arguments', {}))
+                    data = await self.agent.call(request.get('name'), request.get('arguments', {}),
+                                                  connection=connection)
+                    self._track_agent_serial(serial_sessions, request, data)
                     response = dict(type='agent-result', id=request.get('id'), success=True, data=data)
                 except Exception as exc:
                     response = dict(type='agent-result', id=request.get('id') if isinstance(request, dict) else None,
@@ -1025,6 +1079,12 @@ class ManagerServer(AdbServiceMixin):
                 await self._send(ws, response)
         except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed, ValueError, AttributeError):
             return
+        finally:
+            for local, node_id, session_id in serial_sessions:
+                try:
+                    await self._run_blocking(self._release_agent_serial, local, node_id, session_id, connection)
+                except Exception as exc:
+                    log('SERIAL', f'Agent 断开时释放串口写锁失败：{type(exc).__name__}: {exc}')
 
     def _log_message_failure(self, msg, exc):
         """消息处理失败要留下可用于定位的痕迹。
@@ -1227,9 +1287,16 @@ class ManagerServer(AdbServiceMixin):
                     data = await self.agent.call(name, arguments)
                 await self._send(ws, dict(type='exec-result', id=msg.get('id'), success=True, data=data))
             except Exception as exc:
-                await self._send(ws, dict(type='exec-result', id=msg.get('id'), success=False, output=str(exc),
-                                         targetUnavailable=typ == 'extension-tool',
-                                         operationUncertain=bool(getattr(exc, 'operation_uncertain', False))))
+                failure = dict(type='exec-result', id=msg.get('id'), success=False, output=str(exc),
+                               targetUnavailable=typ == 'extension-tool',
+                               operationUncertain=bool(getattr(exc, 'operation_uncertain', False)))
+                fields = lock_fields(exc)
+                if fields:
+                    failure['lock'] = fields
+                generation = getattr(exc, 'generation', '')
+                if isinstance(generation, str) and generation:
+                    failure['generation'] = generation
+                await self._send(ws, failure)
             return
         agent = getattr(self, 'agent', None)
         if agent and typ == 'terminal-control' and msg.get('action') == 'take':

@@ -95,7 +95,6 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gui_remote_configure_same_port_and_stream_generation(self):
         """远程连接参数在原COM应用，持续流更新配置并拒绝旧代次输入。"""
-        from extension_tools import RemoteToolError
         self.registry.call('serial','permission',{'allowed':True})
         opened=await self.gui('open',{'port':'COM3','requestId':uuid.uuid4().hex})
         sid=opened['sessionId'];wire=self.slave_ports[0][2]
@@ -110,7 +109,7 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             if current['generation']==updated['generation']:break
             await asyncio.sleep(.02)
         self.assertEqual(current['config']['baudrate'],115200)
-        with self.assertRaisesRegex(RemoteToolError,'代次'):
+        with self.assertRaisesRegex(PermissionError,'代次'):
             await self.gui('write',{'sessionId':sid,'generation':opened['generation'],'data':'OLD'})
         await self.gui('write',{'sessionId':sid,'generation':updated['generation'],'data':'NEW'})
         self.assertEqual(wire.writes,[b'NEW']);self.assertTrue(wire.settings['rtscts'])
@@ -162,13 +161,19 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
     async def test_gui_disconnect_closes_local_session(self):
         await self._assert_gui_disconnect_closes('computer:local',self.local,self.local_ports)
 
-    async def test_gui_disconnect_closes_legacy_remote_session(self):
+    async def test_remote_open_rejects_mismatched_slave_protocol(self):
+        """从机不返回写锁协议版本时直接报错，不降级回旧行为。"""
+        self.registry.call('serial','permission',{'allowed':True})
         node=self.harness.master.node;submit=node.submit
-        def legacy(*args,**kwargs):
-            kwargs.get('payload',{}).pop('serialStreamProtocol',None)
-            return submit(*args,**kwargs)
-        with patch.object(node,'submit',side_effect=legacy):
-            await self._assert_gui_disconnect_closes(self.target,self.slave,self.slave_ports)
+        legacy={'success':True,'output':'','data':{'sessionId':'b'*32,'state':'running',
+            'serialStreamProtocol':1,'streamId':'serial-'+'b'*32}}
+        def old_slave(peer,kind,payload=None,**kwargs):
+            if payload and payload.get('tool')=='serial' and payload.get('action')=='open':
+                return relay.Result(reqId='legacy',status=relay.STATUS_OK,extra={'data':legacy})
+            return submit(peer,kind,payload=payload,**kwargs)
+        with patch.object(node,'submit',side_effect=old_slave):
+            with self.assertRaisesRegex(RuntimeError,'从机版本不匹配'):
+                await self.gui('open',{'port':'COM3','requestId':uuid.uuid4().hex})
 
     async def _assert_gui_disconnect_closes(self,target,service,ports):
         from desktop_terminals import DesktopTerminals
@@ -264,13 +269,20 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
             'data':'A中B','format':'text','interCharDelayMs':1})
         self.assertEqual(self.slave_ports[0][2].writes,[raw,b'A','中'.encode(),b'B'])
         gui=await self.gui('open',{'port':'COM3','requestId':uuid.uuid4().hex})
-        self.assertTrue(gui['writable'])
         self.assertEqual(gui['serialWritePacingProtocol'],1)
+        # 新模型下写锁由谁先写谁持有，GUI 通过显式接管抢占，不依赖旧「GUI 优先」。
+        taken=await self.gui('control',{'sessionId':gui['sessionId'],'generation':gui['generation'],'operation':'take'})
+        self.assertEqual((taken['writeHolder'],taken['writeLocked'],taken['writable']),('gui',False,True))
         rejected=await agent_client.call('extension_call',{'target':self.target,'tool':'serial','action':'write',
             'arguments':{'sessionId':opened['sessionId'],'generation':opened['generation'],'data':'OLD'}})
         self.assertFalse(rejected['data']['success'],rejected)
-        await self.gui('write',{'sessionId':gui['sessionId'],'generation':gui['generation'],'format':'hex','data':'00 FF'})
-        await self.gui('write',{'sessionId':gui['sessionId'],'generation':gui['generation'],
+        locked=await agent_client.call('extension_call',{'target':self.target,'tool':'serial','action':'write',
+            'arguments':{'sessionId':opened['sessionId'],'generation':taken['generation'],'data':'OLD2'}})
+        self.assertFalse(locked['data']['success'],locked)
+        self.assertEqual(locked['data']['lock']['code'],'write-locked')
+        self.assertEqual(locked['data']['lock']['holder'],'gui')
+        await self.gui('write',{'sessionId':gui['sessionId'],'generation':taken['generation'],'format':'hex','data':'00 FF'})
+        await self.gui('write',{'sessionId':gui['sessionId'],'generation':taken['generation'],
             'format':'text','data':'A中B','interCharDelayMs':1})
         self.assertEqual(self.slave_ports[0][2].writes,
             [raw,b'A','中'.encode(),b'B',b'\x00\xff',b'A','中'.encode(),b'B'])
@@ -298,7 +310,8 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         socket.request=SimpleNamespace(headers={'Origin':f'http://127.0.0.1:{server._HTTP_PORT}'})
         await self.manager._handle_message(socket,{'type':'extension-tool','id':'x','tool':'serial','target':'computer:local',
             'action':'open','arguments':{'port':'COM3','requestId':uuid.uuid4().hex}})
-        self.assertTrue(sent[-1]['success'],sent[-1]);self.assertEqual(sent[-1]['data']['controller'],'gui')
+        self.assertTrue(sent[-1]['success'],sent[-1]);self.assertEqual(sent[-1]['data']['writeHolder'],'')
+        self.assertTrue(sent[-1]['data']['writable']);self.assertEqual(sent[-1]['data']['serialLockProtocol'],2)
         pair=self.harness.master.node.pairing.get(self.harness.slave.config.nodeId)
         stale=relay.new_request(relay.KIND_EXTENSION_TOOL,'pc-a',payload={'sourceNodeId':self.harness.master.config.nodeId,
             'targetNodeId':self.harness.slave.config.nodeId,'connectionId':pair.connectionId+'-old',
@@ -310,11 +323,9 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.slave_ports[-1][2].closed)
 
     async def test_stream_latency_bytes_and_no_control_requests(self):
+        """持续流收发不写请求目录，同机回显延迟保持低位（旧从机不再兼容）。"""
         self.registry.call('serial','permission',{'allowed':True})
-        node=self.harness.master.node;submit=node.submit
-        def legacy(*args,**kwargs):
-            kwargs.get('payload',{}).pop('serialStreamProtocol',None)
-            return submit(*args,**kwargs)
+        node=self.harness.master.node
         async def samples(opened):
             cursor=0;times=[]
             for index in range(12):
@@ -327,23 +338,19 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.002)
                 self.assertEqual(received,raw);times.append((time.monotonic()-start)*1000)
             return times[2:]
-        with patch.object(node,'submit',side_effect=legacy):
-            old=await self.gui('open',{'port':'COM3','requestId':uuid.uuid4().hex})
-            old_times=await samples(old)
-            await self.gui('close',dict(sessionId=old['sessionId']))
         new=await self.gui('open',{'port':'COM3','requestId':uuid.uuid4().hex})
         self.assertEqual(new['serialStreamProtocol'],1)
+        self.assertEqual(new['serialLockProtocol'],2)
         with patch.object(node,'submit',side_effect=AssertionError('持续收发不应写入请求目录')):
             new_times=await samples(new)
             await self.gui('close',dict(sessionId=new['sessionId']))
-        self.assertLess(statistics.median(new_times),statistics.median(old_times))
-        print('  [MEASURE] 同机共享目录/假COM 输入→完整字节回显：旧协议P50 %.1fms，新持续流P50 %.1fms / 最大 %.1fms（10次，非双机SLA）'%(
-            statistics.median(old_times),statistics.median(new_times),max(new_times)),flush=True)
+        self.assertLess(statistics.median(new_times),300)
+        print('  [MEASURE] 同机共享目录/假COM 输入→完整字节回显：持续流P50 %.1fms / 最大 %.1fms（10次，非双机SLA）'%(
+            statistics.median(new_times),max(new_times)),flush=True)
 
     async def test_stream_uncertain_no_replay_and_other_owner_survives(self):
         self.registry.call('serial','permission',{'allowed':True})
         local=self.registry.call('serial','open',{'port':'COM3','requestId':uuid.uuid4().hex},caller='gui')['data']
-        self.registry.call('serial','control',{'sessionId':local['sessionId'],'generation':local['generation'],'operation':'release'},caller='gui')
         opened=await self.gui('open',{'port':'COM3','requestId':uuid.uuid4().hex})
         client=self.harness.master._serial_clients[(self.harness.slave.config.nodeId,opened['sessionId'],'gui')]
         with patch('serial_stream.ACK_WAIT_SECONDS',.1),patch.object(client.channel,'read_meta',return_value=dict(client.meta)):

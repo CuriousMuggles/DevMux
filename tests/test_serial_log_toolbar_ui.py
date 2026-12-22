@@ -63,7 +63,7 @@ def check(endpoint, manager):
         serial_id=evaluate('originalSession')
         wire=manager.serial.ports['COM3']['transport']
         assert evaluate("[...p.querySelectorAll('.serial-toolbar button')].map(e=>e.textContent.trim())")==['⇄','📋','⚡','⚙']
-        assert evaluate("p.querySelector('.terminal-panel-header > .serial-control-toggle')?.dataset.state==='release' && p.querySelectorAll('.serial-control-toggle').length===1")
+        assert evaluate("p.querySelector('.terminal-panel-header > .serial-control-toggle')?.dataset.state==='takeover' && p.querySelectorAll('.serial-control-toggle').length===1")
         assert evaluate("p.querySelector('.serial-settings-panel').hidden")
         assert evaluate("getComputedStyle(p.querySelector('.serial-toolbar')).display==='none' && p.querySelector('.serial-status').getClientRects().length > 0")
         click('.serial-terminal-panel .terminal-xterm', button='right')
@@ -71,10 +71,10 @@ def check(endpoint, manager):
             'XMODEM 文件传输', '串口日志记录', '快捷指令', '串口设置',
         ]
         click('.terminal-panel-header > .serial-control-toggle')
-        wait(lambda:evaluate("p.querySelector('.serial-control-toggle').dataset.state==='takeover'"))
-        assert evaluate("p.querySelector('.serial-control-toggle').title==='接管输入权'")
-        click('.terminal-panel-header > .serial-control-toggle')
         wait(lambda:evaluate("p.querySelector('.serial-control-toggle').dataset.state==='release'"))
+        assert evaluate("p.querySelector('.serial-control-toggle').title==='交还串口占用'")
+        click('.terminal-panel-header > .serial-control-toggle')
+        wait(lambda:evaluate("p.querySelector('.serial-control-toggle').dataset.state==='takeover'"))
         open_tool('serial-settings')
         identifier=wait(lambda:next((k for k,v in manager.desktop_terminals.records.items() if v['key'].startswith('settings:')),None))
         cfg=child(identifier)
@@ -153,11 +153,15 @@ def check(endpoint, manager):
             terminal_id=wait(lambda:evaluate('w.floating.windowId'))
             detached=child(terminal_id)
             control = '.terminal-panel-header > .serial-control-toggle'
-            assert evaluate("document.querySelector('.terminal-panel-header > .serial-control-toggle')?.title==='交还输入权'", detached)
-            click(control, detached)
-            wait(lambda:evaluate("document.querySelector('.serial-control-toggle').dataset.state==='takeover'", detached))
+            if evaluate("document.querySelector('.terminal-panel-header > .serial-control-toggle')?.dataset.state", detached) != 'takeover':
+                click(control, detached)
+                wait(lambda:evaluate("document.querySelector('.serial-control-toggle').dataset.state==='takeover'", detached))
+            assert evaluate("document.querySelector('.terminal-panel-header > .serial-control-toggle')?.title==='接管串口占用'", detached)
             click(control, detached)
             wait(lambda:evaluate("document.querySelector('.serial-control-toggle').dataset.state==='release'", detached))
+            assert evaluate("document.querySelector('.serial-control-toggle').title==='交还串口占用'", detached)
+            click(control, detached)
+            wait(lambda:evaluate("document.querySelector('.serial-control-toggle').dataset.state==='takeover'", detached))
             open_tool('serial-settings',detached)
             settings_id=wait(lambda:next((k for k,v in manager.desktop_terminals.records.items() if v['key'].startswith('settings:')),None))
             cfg=child(settings_id)

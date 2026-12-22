@@ -31,6 +31,9 @@ def worker(output):
             server.HTTP_PORT=exclusive_port(20480);server.WS_PORT=exclusive_port(20780)
             http=server.start_http_server();manager=server.ManagerServer()
             fake,created=service(runtime/'serial.json');manager.serial.close();manager.serial=fake;manager.extension_tools.services['serial']=fake
+            # 页面启动会触发插件更新检查，联网拉清单期间会占住 WS 消息循环；
+            # 隔离它，避免网络状况把等待预算耗尽。
+            manager.plugin_updater.check=lambda force=False:{'updates':[],'blocked':[],'checkedAt':None,'source':None}
             backend=threading.Thread(target=lambda:asyncio.run(manager.run()),daemon=True);backend.start()
             def wait(fn):
                 deadline=time.monotonic()+20
@@ -40,6 +43,14 @@ def worker(output):
                 raise AssertionError('原生窗口等待超时')
             wait(lambda:getattr(manager,'_ws_port',0))
             root=webview.create_window('NATIVE-TERMINAL-TEST',f'http://127.0.0.1:{server._HTTP_PORT}/',width=800,height=600,x=20,y=20,hidden=True,focus=False)
+            user32=ctypes.windll.user32
+            user32.GetWindowLongW.argtypes=[ctypes.c_void_p,ctypes.c_int];user32.GetWindowLongW.restype=ctypes.c_long
+            user32.SetWindowLongW.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_long];user32.SetWindowLongW.restype=ctypes.c_long
+            def deactivate(window):
+                # 测试窗口不得抢焦点：子窗被移动/最大化/还原后一旦激活，操作者的键盘会直接写进假串口。
+                if window.native is None: return
+                handle=ctypes.c_void_p(window.native.Handle.ToInt64())
+                user32.SetWindowLongW(handle,-20,user32.GetWindowLongW(handle,-20)|0x08000000)
             # 此项通过JS验证协议输入；不激活测试子窗，避免干扰操作者键盘。
             def background_window(*args, **kwargs):
                 kwargs['focus'] = False
@@ -62,6 +73,7 @@ def worker(output):
                     root.evaluate_js("[...SerialIntegration.windows.values()][0].floating.detach(200,150)")
                     wait(lambda:any(r.get('native') and r.get('child') for r in manager.desktop_terminals.records.values()))
                     child=next(r['native'] for r in manager.desktop_terminals.records.values())
+                    deactivate(child)
                     wait(lambda:child.evaluate_js("document.getElementById('desktop-message')?.hidden===true"))
                     main_bounds=rect(root);child.move(main_bounds['right']+80,main_bounds['top']+20)
                     bounds=rect(child);assert bounds['left']>main_bounds['right'],(main_bounds,bounds)

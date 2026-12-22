@@ -48,7 +48,7 @@ SCRIPT = r"""
   el('powershell-select-close').click();
   el('window-tab').click();el('window-serial').click();
   await wait(()=>!el('serial-open').disabled);
-  assert(el('serial-port').options.length===2 && el('serial-baudrate').value==='921600','端口枚举与默认波特率');
+  assert(el('serial-port').options.length===2 && el('serial-port-config').textContent.includes('921600') && !el('serial-baudrate'),'端口枚举、当前端口参数展示且打开对话框不再携带参数');
   el('serial-open').click();
   await wait(()=>SerialIntegration.windows.size===1);
   let window1=[...SerialIntegration.windows.values()][0];
@@ -70,12 +70,12 @@ SCRIPT = r"""
   await wait(()=>text().includes('00 FF 41 0D 0A'));
   command.value='0G';send.click();await sleep(50);
   assert(panel.querySelector('.serial-status').textContent.includes('HEX'),'非法HEX没有明确拒绝');
-  assert(panel.querySelector('.serial-control-toggle').textContent.includes('交还'),'持有输入权时按钮应显示交还');
+  assert(panel.querySelector('.serial-control-toggle').textContent.includes('交还'),'持有写锁时按钮应显示交还');
   panel.querySelector('.serial-control-toggle').click();
-  await wait(()=>!window1.snapshot().writable);
-  assert(panel.querySelector('.serial-control-toggle').textContent.includes('接管'),'失去输入权时按钮应显示接管');
+  await wait(()=>window1.snapshot().writeHolder==='' && window1.snapshot().writable);
+  assert(panel.querySelector('.serial-control-toggle').textContent.includes('接管'),'交还后按钮应显示接管');
   command.value='42';send.click();
-  await wait(()=>window1.snapshot().writable && text().includes('42'));
+  await wait(()=>window1.snapshot().writeHolder==='gui' && text().includes('42'));
   panel.querySelector('.maximize').click();panel.querySelector('.maximize').click();
   panel.querySelector('.minimize').click();assert(panel.classList.contains('minimized'),'最小化');
   panel.querySelector('.minimize').click();assert(!panel.classList.contains('minimized'),'恢复');
@@ -84,7 +84,7 @@ SCRIPT = r"""
   assert(document.querySelector('#device-tabs').textContent.includes('Serial · COM12'),'第二串口标签');
   const windows=[...SerialIntegration.windows.values()];
   await windows[1].close();assert(SerialIntegration.windows.size===1,'关闭不应关闭另一COM');
-  return {ok:true,checks:['菜单/PowerShell配置','COM枚举/921600','文本/HEX','非法HEX','GUI交还/自动接管','最小化/最大化','多COM/关闭隔离']};
+  return {ok:true,checks:['菜单/PowerShell配置','COM枚举/921600','文本/HEX','非法HEX','GUI交还/自动取锁','最小化/最大化','多COM/关闭隔离']};
 })()
 """
 
@@ -109,6 +109,9 @@ def run(check_only=None):
                 manager=server.ManagerServer()
                 manager.serial=fake;manager.extension_tools.services['serial']=fake
                 manager._commands_path=lambda:str(runtime/'commands.json')
+                # 页面启动会触发插件更新检查，联网拉清单期间会占住 WS 消息循环；
+                # 隔离它，避免网络状况把等待预算耗尽。
+                manager.plugin_updater.check=lambda force=False:{'updates':[],'blocked':[],'checkedAt':None,'source':None}
                 failures=[]
                 def backend_run():
                     try:asyncio.run(manager.run())

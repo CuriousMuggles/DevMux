@@ -21,13 +21,11 @@ SETUP = r'''(async()=>{
  for(const window of [...SerialIntegration.windows.values()]) await window.close();
  document.getElementById('window-serial').click();
  await wait(()=>!document.getElementById('serial-open').disabled);
- const baud=document.getElementById('serial-baudrate');
- assert(baud.list.options.length>=20,'单一波特率输入未提供常用值列表');
- baud.value='115200';assert(baud.value==='115200','常用波特率选取失败');
- baud.value='123456';assert(baud.value==='123456','自定义波特率输入失败');
- baud.value='921600';
- assert(!document.getElementById('serial-baudrate-presets')&&!document.getElementById('serial-dtr')&&!document.getElementById('serial-rts'),'波特率或流控仍有重复控件');
- document.getElementById('serial-port').value='COM3';document.getElementById('serial-open').click();
+ assert(!document.getElementById('serial-baudrate'),'打开对话框不再编辑串口参数，参数由端口配置决定');
+ assert(!document.getElementById('serial-dtr')&&!document.getElementById('serial-rts'),'流控仍有重复控件');
+ document.getElementById('serial-port').value='COM3';
+ assert(document.getElementById('serial-port-config').textContent.includes('921600'),'打开对话框应显示当前端口参数');
+ document.getElementById('serial-open').click();
  await wait(()=>SerialIntegration.windows.size===1);
  window.enhanced=[...SerialIntegration.windows.values()][0];window.ep=enhanced.panel;
  ep.querySelector('.serial-char-delay').value='0';
@@ -217,7 +215,7 @@ def check(endpoint, manager):
             from tests.test_serial_terminal import wait
             wait(lambda:transfer.file.closed and wire.closed)
             _cdp_eval(endpoint,'',r'''(async()=>{for(let i=0;i<500;i++){if(typeof ws!=='undefined'&&ws.readyState===1)return true;await new Promise(r=>setTimeout(r,10));}throw Error('连接未恢复');})()''')
-            print('  [PASS] 串口优化Edge：波特率/自定义、指令持久化/编辑/文本与HEX、XMODEM35KB发送/1K接收/原生保存/取消/断连回收')
+            print('  [PASS] 串口优化Edge：端口参数只读展示、指令持久化/编辑/文本与HEX、XMODEM35KB发送/1K接收/原生保存/取消/断连回收')
         finally:
             for task in peers:
                 task.cancel.set();task.thread.join(3);task.dispose()

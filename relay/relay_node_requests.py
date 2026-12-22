@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import relay
+from tool_errors import lock_fields
 from . import relay_adb
 from . import relay_journal
 from . import relay_session
@@ -446,11 +447,18 @@ class NodeRequestsMixin:
                     path,
                 )
         except Exception as exc:
+            fields = lock_fields(exc)
+            extra = {}
+            if fields:
+                extra['lock'] = fields
+            generation = getattr(exc, 'generation', '')
+            if isinstance(generation, str) and generation:
+                extra['generation'] = generation
             self._write_result(
                 relay.Result(
                     reqId=request.reqId, status=relay.STATUS_ERROR,
                     error=f'从机处理异常：{type(exc).__name__}: {exc}', agentId=self.peer_id,
-                    finishedAt=self._now_iso(),
+                    finishedAt=self._now_iso(), extra=extra,
                 ),
                 path,
             )
@@ -507,8 +515,12 @@ class NodeRequestsMixin:
         authorize=lambda:self._extension_owner(request)
         if self.extension_tools is None:
             raise RuntimeError('从机未启用扩展工具接口，请升级从机')
+        protocol=payload.get('serialLockProtocol')
+        if payload.get('tool')=='serial' and protocol not in (None, 2):
+            raise ValueError('串口写锁协议版本不匹配，请同步升级主控与从机')
         data = self.extension_tools.call(payload.get('tool'), payload.get('action'), payload.get('args'),
-                                         remote=True, authorize=authorize, caller=payload.get('caller', 'agent'))
+                                         remote=True, authorize=authorize, caller=payload.get('caller', 'agent'),
+                                         connection=payload.get('connection') or '')
         if (payload.get('tool')=='serial' and payload.get('action')=='open'
                 and payload.get('serialStreamProtocol')==1 and data.get('data',{}).get('state')=='running'):
             from serial_stream import SlaveSerialStream
@@ -518,7 +530,7 @@ class NodeRequestsMixin:
                 stream=self._serial_streams.get(identifier)
                 if stream is None or not stream.thread.is_alive():
                     self._serial_streams[identifier]=SlaveSerialStream(self,request,opened)
-            opened.update(serialStreamProtocol=1,serialWritePacingProtocol=1,streamId='serial-'+identifier)
+            opened.update(serialStreamProtocol=1,serialWritePacingProtocol=1,serialLockProtocol=2,streamId='serial-'+identifier)
         self._write_result(relay.Result(reqId=request.reqId, status=relay.STATUS_OK,
             agentId=self.peer_id, finishedAt=self._now_iso(), extra={'data': data}), path)
 

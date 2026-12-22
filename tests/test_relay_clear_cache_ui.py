@@ -152,6 +152,9 @@ def run():
                 srv.LOCAL_DEVICES_ENABLED=False
                 srv.HTTP_PORT=base._free_port(18480);srv.WS_PORT=base._free_port(18580);srv._WS_PORT=srv.WS_PORT
                 httpd=srv.start_http_server();manager=srv.ManagerServer()
+                # 页面启动会触发插件更新检查，联网拉清单期间会占住 WS 消息循环；
+                # 隔离它，避免网络状况把本用例的等待预算耗尽。
+                manager.plugin_updater.check=lambda force=False:{'updates':[],'blocked':[],'checkedAt':None,'source':None}
                 ready=threading.Event()
                 def serve():
                     async def loop():

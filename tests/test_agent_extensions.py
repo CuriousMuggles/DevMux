@@ -146,6 +146,10 @@ class ExtensionsTests(unittest.IsolatedAsyncioTestCase):
         from contextlib import closing
         from plugin_pack import pack
         from plugin_manager import PluginManager
+        # 插件凭据默认放在 %LOCALAPPDATA%\ADBManager\mijia（本机多实例共享登录）；
+        # 隔离到临时目录，避免本机真实登录态让「刚安装即未登录」的断言失效。
+        isolated=patch.dict(os.environ,{'LOCALAPPDATA':str(self.root/'localappdata')})
+        isolated.start();self.addCleanup(isolated.stop)
         def names(response):return {item['tool'] for item in response['data']['tools']}
         self.assertNotIn('mijia',names(await agent_client.call('extensions_list',{})))
         with closing(PluginManager(self.root/'mijia-plugins',self.local)) as plugins:

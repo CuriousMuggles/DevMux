@@ -911,6 +911,9 @@ def run():
         srv._WS_PORT = srv.WS_PORT
         httpd = srv.start_http_server()
         manager = srv.ManagerServer()
+        # 页面启动会触发插件更新检查，联网拉清单期间会占住 WS 消息循环；
+        # 隔离它，避免网络状况把等待预算耗尽。
+        manager.plugin_updater.check = lambda force=False: {'updates': [], 'blocked': [], 'checkedAt': None, 'source': None}
 
         # 替身签名必须与 server.py 中的真实实现保持一致：新增的 key 参数用于
         # 远端设备选路，本测试只覆盖本机设备，因此直接忽略。

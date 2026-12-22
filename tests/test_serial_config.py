@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import uuid
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
-from serial_terminal import SerialService
+from serial_terminal import SerialService, SerialLockError
 from extension_tools import ExtensionTools
 from tests.test_serial_terminal import FakeSerial
 
@@ -44,14 +44,21 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(self.wire.calls)
     def test_shared_and_old_generation_denied(self):
         other=self.call('open',caller='agent',port='COM3',requestId=uuid.uuid4().hex)
-        with self.assertRaises(PermissionError):self.configure(baudrate=115200)
+        # 共享接入不再阻止修改参数；只有其他接入持有写锁时才拦截。
+        self.call('write',caller='agent',sessionId=other['sessionId'],generation=other['generation'],data='X')
+        with self.assertRaises(SerialLockError) as blocked:self.configure(baudrate=115200)
+        self.assertEqual(blocked.exception.holder,'agent')
         self.call('close',caller='agent',sessionId=other['sessionId'])
         with self.assertRaises(PermissionError):self.call('configure',sessionId=self.sid,generation='old',baudrate=115200)
         self.assertFalse(self.wire.calls)
-    def test_released_input_and_agent_denied(self):
-        self.call('control',sessionId=self.sid,generation=self.gen,operation='release')
-        with self.assertRaises(PermissionError):self.configure(baudrate=115200)
-        with self.assertRaises(PermissionError):self.call('configure',caller='agent',sessionId=self.sid,generation=self.gen,baudrate=115200)
+    def test_release_and_agent_denied(self):
+        taken=self.call('control',sessionId=self.sid,generation=self.gen,operation='take')
+        released=self.call('control',sessionId=self.sid,generation=taken['generation'],operation='release')
+        self.assertEqual(released['writeHolder'],'')
+        with self.assertRaises(PermissionError):self.call('control',sessionId=self.sid,generation=released['generation'],operation='release')
+        with self.assertRaises(PermissionError):self.call('configure',caller='agent',sessionId=self.sid,generation=released['generation'],baudrate=115200)
+        self.gen=released['generation']
+        self.assertEqual(self.configure(baudrate=115200)['config']['baudrate'],115200)
     def test_active_transfer_denied(self):
         self.call('xmodem-start',sessionId=self.sid,generation=self.gen,requestId=uuid.uuid4().hex,direction='receive')
         with self.assertRaises(RuntimeError):self.configure(baudrate=115200)

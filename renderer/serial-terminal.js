@@ -7,13 +7,8 @@
     <div class="diagnostic-header"><h3>Serial · 串口配置</h3><button id="serial-select-close" class="diagnostic-close" title="关闭">✕</button></div>
     <div id="serial-context"></div>
     <div class="setting-row"><label for="serial-port">COM 端口</label><select id="serial-port" class="tool-select"></select><button id="serial-scan" class="tool-btn">刷新端口</button></div>
-    <div class="setting-row"><label for="serial-baudrate">波特率</label><input id="serial-baudrate" aria-label="波特率，可从常用值中选择或直接输入" list="serial-baudrate-values" type="number" min="1" max="12000000" step="1" value="921600">
-      <datalist id="serial-baudrate-values">${[300,600,1200,2400,4800,9600,14400,19200,38400,57600,115200,230400,460800,500000,576000,921600,1000000,1500000,2000000,3000000].map(value => `<option value="${value}">`).join('')}</datalist></div>
-    <div class="setting-row"><label for="serial-bytesize">数据位</label><select id="serial-bytesize" class="tool-select"><option>8</option><option>7</option><option>6</option><option>5</option></select></div>
-    <div class="setting-row"><label for="serial-parity">校验</label><select id="serial-parity" class="tool-select"><option value="N">无（N）</option><option value="E">偶（E）</option><option value="O">奇（O）</option><option value="M">Mark（M）</option><option value="S">Space（S）</option></select></div>
-    <div class="setting-row"><label for="serial-stopbits">停止位</label><select id="serial-stopbits" class="tool-select"><option>1</option><option>1.5</option><option>2</option></select></div>
-    <div class="setting-row"><label for="serial-flowcontrol">流控</label><select id="serial-flowcontrol" class="tool-select"><option value="none">无</option><option value="xonxoff">XON/XOFF</option><option value="rtscts">RTS/CTS</option><option value="dsrdtr">DSR/DTR</option></select></div>
-    <p class="relay-root-note">选择电脑后枚举该电脑的 COM 口。GUI 与 Agent 共用连接，GUI 输入优先；关闭最后一个接入释放 COM。</p>
+    <p id="serial-port-config" class="relay-root-note" role="status"></p>
+    <p class="relay-root-note">选择电脑后枚举该电脑的 COM 口。GUI 与 Agent 共用连接：端口参数由 DevMux 按端口配置决定，读并行，写入自动取得短租约，冲突时提示可阻塞等待或点「接管」立即抢占；关闭最后一个接入释放 COM。</p>
     <p id="serial-select-status" class="relay-root-note" role="status"></p>
     <div class="setting-row"><button id="serial-open" class="tool-btn primary" disabled>打开终端</button></div>
   </div>`;
@@ -29,6 +24,14 @@
     await scan();
   }, '串口');
 
+  let portConfigs = new Map();
+  function showPortConfig() {
+    const port = el('serial-port').value, item = portConfigs.get(port);
+    el('serial-port-config').textContent = item && item.config
+      ? `${port} 当前参数：${item.config.baudrate} / ${item.config.bytesize} / ${item.config.parity} / ${item.config.stopbits} · ${item.config.flowcontrol}（打开后可在终端设置中修改）`
+      : '参数由 DevMux 按端口配置决定，默认 921600/8/N/1。';
+  }
+  el('serial-port').onchange = showPortConfig;
   async function scan() {
     if (scanning || !context.ready) return;
     scanning = true; el('serial-open').disabled = true; el('serial-scan').disabled = true;
@@ -41,13 +44,16 @@
     }
     const previous = el('serial-port').value;
     el('serial-port').replaceChildren();
+    portConfigs = new Map();
     if (result.success) {
       for (const port of result.data.ports) {
+        portConfigs.set(port.port, port);
         el('serial-port').appendChild(new Option(`${port.port} · ${port.description}${port.opened ? ' · 已打开（可共用）' : ''}`, port.port));
       }
       if ([...el('serial-port').options].some(item => item.value === previous)) el('serial-port').value = previous;
       el('serial-select-status').textContent = result.data.ports.length ? `找到 ${result.data.ports.length} 个 COM 口` : '未发现 COM 口，请连接设备后刷新';
     } else el('serial-select-status').textContent = result.output || '枚举失败';
+    showPortConfig();
     el('serial-open').disabled = !el('serial-port').value || !context.ready || opening;
   }
 
@@ -180,22 +186,25 @@
         if (data.serialStreamProtocol !== 1 || data.inputUncertain !== false) return;
         pendingReceipt = false; force = true;
       }
-      const signature = JSON.stringify([data.state, data.error, data.writable, data.controller, data.shared, controlRevision]);
+      const signature = JSON.stringify([data.state, data.error, data.writeHolder, data.writeLocked, data.writable, data.shared, controlRevision]);
       if (force || signature !== statusSignature) {
         statusSignature = signature;
-        status.textContent = `${data.state === 'running' ? '已连接' : data.error || '已断开'} · ${data.writable ? 'GUI 持有输入权' : data.controller === 'agent' ? 'Agent 持有输入权，GUI 输入可接管' : '可申请输入权'}${data.shared ? ' · 共用连接' : ''}${!target.local && opened.serialStreamProtocol !== 1 ? ' · 旧版从机，升级后可使用快速收发' : ''}${!pacingSupported ? ' · 旧版从机不支持字符间隔' : ''}`;
+        const lockText = data.writeLocked
+          ? (data.writeHolder === 'agent' ? 'Agent 正在使用串口，可点「接管」立即抢占' : '其他窗口正在占用串口')
+          : (data.writeHolder === 'gui' ? 'GUI 占用串口' : '可随时输入');
+        status.textContent = `${data.state === 'running' ? '已连接' : data.error || '已断开'} · ${lockText}${data.shared ? ' · 共用连接' : ''}${!target.local && opened.serialStreamProtocol !== 1 ? ' · 旧版从机，升级后可使用快速收发' : ''}${!pacingSupported ? ' · 旧版从机不支持字符间隔' : ''}`;
       }
       applyInputState();
     }
     function updateControlToggle(data) {
-      const ownsInput = !!data.writable;
-      controlToggle.dataset.state = ownsInput ? 'release' : 'takeover';
-      controlToggle.querySelector('.serial-control-label').textContent = ownsInput ? '交还' : '接管';
-      const title = ownsInput ? '交还输入权' : '接管输入权';
+      const ownsLock = !!data.writeHolder && !data.writeLocked;
+      controlToggle.dataset.state = ownsLock ? 'release' : 'takeover';
+      controlToggle.querySelector('.serial-control-label').textContent = ownsLock ? '交还' : '接管';
+      const title = ownsLock ? '交还串口占用' : '接管串口占用';
       controlToggle.title = title;
       controlToggle.setAttribute('aria-label', title);
-      controlToggle.classList.toggle('serial-control-owned', ownsInput);
-      controlToggle.classList.toggle('serial-control-available', !ownsInput);
+      controlToggle.classList.toggle('serial-control-owned', ownsLock);
+      controlToggle.classList.toggle('serial-control-available', !ownsLock);
     }
     function applyInputState() {
       const controlBlocked = failed || reconnecting || transferBusy || configBusy;
@@ -204,10 +213,10 @@
       for (const button of panel.querySelectorAll('.serial-send,.serial-shortcuts')) button.disabled = blocked;
       controlToggle.disabled = controlBlocked;
       const capable = target.local || lastState.serialConfigProtocol === 1;
-      configApply.disabled = blocked || !capable || !lastState.writable || !!lastState.shared;
+      configApply.disabled = blocked || !capable || !!lastState.writeLocked;
       for (const input of Object.values(configInputs)) input.disabled = blocked || !capable;
       panel.querySelector('.serial-config-reset').disabled = configBusy;
-      const hint = !capable ? '从机不支持在线修改参数，请升级从机' : lastState.shared ? 'COM仍有其他接入，关闭其他接入后可应用' : !lastState.writable ? '请先接管输入权再应用串口参数' : '参数将在当前COM连接上应用，不会自动重开';
+      const hint = !capable ? '从机不支持在线修改参数，请升级从机' : lastState.writeLocked ? '串口正被其他接入写入，点「接管」抢占或稍后再应用' : '参数将在当前COM连接上应用，不会自动重开';
       if (configHint.textContent !== hint) configHint.textContent = hint;
 
     }
@@ -357,6 +366,8 @@
         if (!result.success) {
           // 已按本地回显显示的字符并没有送达，必须显式纠正，不能让屏幕撒谎。
           if (echo.checked) term.write('\r\n[输入未送达] ');
+          if (result.lock && result.lock.generation) generation = result.lock.generation;
+          else if (result.generation) generation = result.generation;
           status.textContent = result.operationUncertain ? '发送结果未确认，不会自动重发' : result.output || '输入未发送';
           if (result.operationUncertain) pauseInput('发送结果待确认，继续接收输出；不会重发，请等待回执或关闭后重开');
           return;
@@ -444,7 +455,8 @@
       }, transferId => callWS('serial-xmodem-save', {target: target.target, sessionId, transferId}, 600000), () => transferWindow.show());
     controlToggle.onclick = () => enqueue(async () => {
       if (controlToggle.disabled) return;
-      const operation = lastState.writable ? 'release' : 'take';
+      const ownsLock = !!lastState.writeHolder && !lastState.writeLocked;
+      const operation = ownsLock ? 'release' : 'take';
       const result = await request('control', {operation, generation});
       if (!alive) return;
       if (result.success) snapshot(result.data, true);
@@ -496,7 +508,7 @@
       opening = true;
       try {
         const reopened = await callWS('extension-tool', {tool: 'serial', target: target.target, action: 'open',
-          arguments: {port: opened.port, ...opened.config, requestId: crypto.randomUUID().replace(/-/g, '')}}, 60000);
+          arguments: {port: opened.port, requestId: crypto.randomUUID().replace(/-/g, '')}}, 60000);
         if (!reopened.success) throw new Error(reopened.output || '串口目标不可用');
         await openTerminal(target, reopened.data); return true;
       } finally { opening = false; }
@@ -512,13 +524,7 @@
     if (opening || !context.ready) return;
     const target = context.targets.find(item => item.target === context.target);
     if (!target) return;
-    if (!el('serial-baudrate').checkValidity() || !el('serial-baudrate').value) {
-      el('serial-select-status').textContent = '波特率必须为1～12000000的整数'; return;
-    }
-    const args = {port: el('serial-port').value, baudrate: Number(el('serial-baudrate').value),
-      bytesize: Number(el('serial-bytesize').value), parity: el('serial-parity').value,
-      stopbits: Number(el('serial-stopbits').value), flowcontrol: el('serial-flowcontrol').value,
-      dtr: false, rts: false};
+    const args = {port: el('serial-port').value};
     const identity = JSON.stringify({target: target.target, ...args});
     if (!recovery || recovery.identity !== identity) recovery = {identity, requestId: crypto.randomUUID().replace(/-/g, '')};
     opening = true; context.setBusy(true); el('serial-open').disabled = true;

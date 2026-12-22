@@ -31,6 +31,9 @@ def worker(output):
             server.HTTP_PORT=exclusive_port(20480);server.WS_PORT=exclusive_port(20780)
             http=server.start_http_server();manager=server.ManagerServer()
             fake,created=service(runtime/'serial.json');manager.serial.close();manager.serial=fake;manager.extension_tools.services['serial']=fake
+            # 页面启动会触发插件更新检查，联网拉清单期间会占住 WS 消息循环；
+            # 隔离它，避免网络状况把等待预算耗尽。
+            manager.plugin_updater.check=lambda force=False:{'updates':[],'blocked':[],'checkedAt':None,'source':None}
             backend=threading.Thread(target=lambda:asyncio.run(manager.run()),daemon=True);backend.start()
             def wait(fn):
                 deadline=time.monotonic()+20

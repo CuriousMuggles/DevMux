@@ -12,7 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from extension_tools import ExtensionTools
-from serial_terminal import SerialService, MAX_HISTORY
+from serial_terminal import SerialService, SerialLockError, MAX_HISTORY, WRITE_LEASE_S, HOLD_LEASE_S
 
 
 class FakeSerial:
@@ -89,6 +89,7 @@ class SerialTests(unittest.TestCase):
         request = uuid.uuid4().hex
         opened = self.open(requestId=request)
         self.assertEqual(opened['config']['baudrate'],921600)
+        self.assertEqual(opened['serialLockProtocol'],2)
         self.assertEqual(self.open(requestId=request)['sessionId'],opened['sessionId'])
         self.assertEqual(len(self.created),1)
         raw = bytes(range(256))
@@ -101,38 +102,94 @@ class SerialTests(unittest.TestCase):
         rest = self.call('read', {'sessionId':opened['sessionId'],'cursor':17})
         self.assertEqual(base64.b64decode(rest['data']),raw[17:])
         self.assertFalse(rest['hasMore'])
-        for bad in ({'baudrate':True},{'baudrate':0},{'bytesize':9},{'stopbits':True},
-                    {'parity':'X'},{'flowcontrol':'X'},{'dtr':1},{'port':'COM999'}):
-            with self.assertRaises((ValueError,RuntimeError)): self.open(**bad)
         for mode,data in [('hex','0'),('hex','GG'),('base64','@'),('text','测试')]:
             with self.assertRaises((ValueError,UnicodeError)):
                 self.call('write', {'sessionId':opened['sessionId'],'generation':opened['generation'],
                     'format':mode,'data':data,'encoding':'ascii'})
-        with self.assertRaises(RuntimeError): self.open(baudrate=115200)
-        with self.assertRaises(ValueError): self.open(requestId=request,baudrate=115200)
+        # 串口参数归属端口：open 忽略旧调用方携带的参数，不因参数不同报错。
+        ignored = self.open(baudrate=115200, bytesize=7)
+        self.assertEqual(ignored['config']['baudrate'],921600)
+        self.assertEqual(ignored['config']['bytesize'],8)
+        self.assertEqual(self.call('status',{'sessionId':ignored['sessionId']})['config'], self.call('status',{'sessionId':opened['sessionId']})['config'])
+        self.assertEqual(len(self.created),1)
+        self.assertEqual(self.open(requestId=request, baudrate=115200)['sessionId'], opened['sessionId'])
+        with self.assertRaises((ValueError,RuntimeError)): self.open(port='COM999')
+        self.assertEqual(self.open(requestId=uuid.uuid4().hex, port='COM3')['port'], 'COM3')
         with self.assertRaises(ValueError): self.call('open',{'port':'COM3','requestId':uuid.uuid4().hex,'caller':'gui'})
 
-    def test_gui_priority_shared_handles(self):
+    def test_auto_write_lease_and_shared_handles(self):
         agent = self.open(); another = self.open(); gui = self.open('gui')
         self.assertEqual(len(self.created),1)
-        self.assertTrue(gui['writable']); self.assertTrue(gui['shared']); self.assertFalse(another['writable'])
-        self.assertNotEqual(gui['generation'],agent['generation'])
+        # 空闲时所有接入都可写，open 不占用写锁。
+        for view in (agent, another, gui):
+            self.assertTrue(view['writable']); self.assertEqual(view['writeHolder'],'')
+            self.assertFalse(view['writeLocked'])
+        self.assertTrue(gui['shared'])
+        self.call('write', {'sessionId':agent['sessionId'],'generation':agent['generation'],'data':'A'})
+        held = self.call('status', {'sessionId':agent['sessionId']})
+        self.assertEqual((held['writeHolder'], held['writeLocked'], held['writable']), ('agent', False, True))
+        blocked = self.call('status', {'sessionId':gui['sessionId']}, 'gui')
+        self.assertEqual((blocked['writeHolder'], blocked['writeLocked'], blocked['writable']), ('agent', True, False))
+        self.assertGreater(blocked['writeRetryAfterMs'], 0)
+        with self.assertRaises(SerialLockError) as denied:
+            self.call('write', {'sessionId':gui['sessionId'],'generation':blocked['generation'],'data':'NO'}, 'gui')
+        self.assertEqual(denied.exception.holder, 'agent')
+        self.assertEqual(denied.exception.generation, blocked['generation'])
+        self.assertGreater(denied.exception.retry_after_ms, 0)
+        self.assertEqual(denied.exception.lock_fields()['code'], 'write-locked')
+        # 其他接入不可读别人的接入；接管后旧代次失效，Agent 被拒。
+        with self.assertRaises(PermissionError): self.call('read',{'sessionId':gui['sessionId']})
+        taken = self.call('control', {'sessionId':gui['sessionId'],'generation':blocked['generation'],'operation':'take'}, 'gui')
+        self.assertEqual((taken['writeHolder'], taken['writeLocked'], taken['writable']), ('gui', False, True))
+        self.assertNotEqual(taken['generation'], blocked['generation'])
         with self.assertRaises(PermissionError):
             self.call('write', {'sessionId':agent['sessionId'],'generation':agent['generation'],'data':'OLD'})
-        with self.assertRaises(PermissionError):
-            self.call('control',{'sessionId':agent['sessionId'],'generation':gui['generation'],'operation':'take'})
-        with self.assertRaises(PermissionError): self.call('read',{'sessionId':gui['sessionId']})
-        released = self.call('control',{'sessionId':gui['sessionId'],'generation':gui['generation'],'operation':'release'},'gui')
-        taken = self.call('control',{'sessionId':agent['sessionId'],'generation':released['generation'],'operation':'take'})
-        wait_gui = self.call('status',{'sessionId':gui['sessionId']},'gui')
-        self.call('write',{'sessionId':gui['sessionId'],'generation':wait_gui['generation'],'data':'GUI'},'gui')
-        with self.assertRaises(PermissionError):
-            self.call('write',{'sessionId':agent['sessionId'],'generation':taken['generation'],'data':'OLD2'})
-        self.assertEqual(self.created[0][2].writes,[b'GUI'])
+        fresh = self.call('status', {'sessionId':agent['sessionId']})
+        self.assertTrue(fresh['writeLocked'])
+        with self.assertRaises(SerialLockError) as again:
+            self.call('write', {'sessionId':agent['sessionId'],'generation':fresh['generation'],'data':'OLD2'})
+        self.assertEqual(again.exception.holder, 'gui')
+        released = self.call('control', {'sessionId':gui['sessionId'],'generation':taken['generation'],'operation':'release'}, 'gui')
+        self.assertEqual((released['writeHolder'], released['writeLocked']), ('', False))
+        self.call('write', {'sessionId':agent['sessionId'],'generation':released['generation'],'data':'B'})
+        self.assertEqual(self.created[0][2].writes, [b'A', b'B'])
         self.call('close',{'sessionId':gui['sessionId']},'gui'); self.assertFalse(self.created[0][2].closed)
         self.call('close',{'sessionId':agent['sessionId']}); self.assertFalse(self.created[0][2].closed)
         self.call('close',{'sessionId':another['sessionId']}); self.assertTrue(self.created[0][2].closed)
         self.assertFalse(self.serial.ports)
+
+    def test_lease_expiry_takeover_and_disconnect_release(self):
+        agent = self.open(); gui = self.open('gui')
+        self.call('write', {'sessionId':agent['sessionId'],'generation':agent['generation'],'data':'A'})
+        slot = self.serial.ports['COM3']
+        self.assertLessEqual(slot['leaseUntil'] - time.monotonic(), WRITE_LEASE_S + .5)
+        with self.serial._lock: slot['leaseUntil'] = time.monotonic() - .01
+        gui_state = self.call('status', {'sessionId':gui['sessionId']}, 'gui')
+        self.assertEqual((gui_state['writeHolder'], gui_state['writeLocked'], gui_state['writable']), ('', False, True))
+        self.call('write', {'sessionId':gui['sessionId'],'generation':gui_state['generation'],'data':'B'}, 'gui')
+        self.assertEqual(self.call('status', {'sessionId':gui['sessionId']}, 'gui')['writeHolder'], 'gui')
+        # 显式 taken 租约使用长租约；连接断开清理只释放该连接令牌自己持有的锁。
+        taken = self.call('control', {'sessionId':agent['sessionId'],'generation':gui_state['generation'],'operation':'take'})
+        self.assertEqual(taken['writeHolder'], 'agent')
+        self.assertGreater(slot['leaseUntil'] - time.monotonic(), WRITE_LEASE_S)
+        self.assertLessEqual(slot['leaseUntil'] - time.monotonic(), HOLD_LEASE_S + .5)
+        self.assertFalse(self.serial.release_write_lock(agent['sessionId'], connection='other'))
+        self.assertTrue(self.serial.release_write_lock(agent['sessionId'], connection=''))
+        self.assertEqual(self.call('status', {'sessionId':gui['sessionId']}, 'gui')['writeHolder'], '')
+        # 无锁时释放报错，不抢占别人。
+        with self.assertRaises(PermissionError):
+            self.call('control', {'sessionId':agent['sessionId'],'generation':taken['generation'],'operation':'release'})
+
+    def test_parallel_read_cursors(self):
+        first = self.open(); second = self.open('gui')
+        self.call('write', {'sessionId':first['sessionId'],'generation':first['generation'],'data':'HELLO'})
+        wait(lambda: self.call('status', {'sessionId':first['sessionId']})['nextCursor'] == 5)
+        a = self.call('read', {'sessionId':first['sessionId'],'cursor':1,'limit':2})
+        b = self.call('read', {'sessionId':second['sessionId'],'cursor':0,'limit':5}, 'gui')
+        self.assertEqual(base64.b64decode(a['data']), b'EL')
+        self.assertEqual(base64.b64decode(b['data']), b'HELLO')
+        again = self.call('read', {'sessionId':second['sessionId'],'cursor':0,'limit':5}, 'gui')
+        self.assertEqual(again['data'], b['data'])
 
     def test_remote_permission_ownership_and_revocation(self):
         with self.assertRaises(PermissionError): self.open(owner='peer:g1')

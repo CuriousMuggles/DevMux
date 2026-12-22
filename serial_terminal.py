@@ -1,4 +1,4 @@
-"""COM 交互服务：一个物理连接、字节游标、多接入和 GUI 优先控制。"""
+"""COM 交互服务：一个物理连接、字节游标、多接入和自动写租约。"""
 import base64
 import json
 import re
@@ -17,6 +17,31 @@ MAX_HISTORY = 1024 * 1024
 MAX_PORTS = 8
 MAX_SESSIONS = 64
 IDLE_SECONDS = 1800
+WRITE_LEASE_S = 5.0
+HOLD_LEASE_S = 30.0
+
+
+class SerialLockError(RuntimeError):
+    """写锁由其他接入持有；携带结构化字段供界面与 Agent 判断，不静默丢弃输入。"""
+    code = 'write-locked'
+
+    def __init__(self, message, *, holder='', retry_after_ms=0, generation=''):
+        super().__init__(message)
+        self.holder = holder
+        self.retry_after_ms = max(0, int(retry_after_ms))
+        self.generation = generation
+
+    def lock_fields(self):
+        return {'code': self.code, 'holder': self.holder,
+                'retryAfterMs': self.retry_after_ms, 'generation': self.generation}
+
+
+class SerialGenerationError(PermissionError):
+    """控制代次已变化；附带最新 generation，便于调用方刷新后重试一次。"""
+
+    def __init__(self, message, generation=''):
+        super().__init__(message)
+        self.generation = generation
 
 
 def enumerate_ports():
@@ -96,16 +121,18 @@ def input_bytes(args):
 
 class SerialService:
     NAME = '串口'
-    ACTIONS = {'config', 'ports', 'open', 'read', 'write', 'control', 'configure', 'close', 'status', 'xmodem-start', 'xmodem-upload', 'xmodem-run',
+    ACTIONS = {'config', 'ports', 'open', 'read', 'write', 'control', 'configure', 'close', 'status', 'release',
+               'xmodem-start', 'xmodem-upload', 'xmodem-run',
                'xmodem-status', 'xmodem-download', 'xmodem-cancel'}
     FIELDS = {
         'config': set(), 'ports': set(),
-        'open': {'port', 'requestId', *DEFAULTS},
+        'open': {'port', 'requestId'},
         'read': {'sessionId', 'cursor', 'limit'},
         'write': {'sessionId', 'generation', 'data', 'format', 'encoding', 'interCharDelayMs'},
         'control': {'sessionId', 'operation', 'generation'},
         'configure': {'sessionId', 'generation', *DEFAULTS},
         'close': {'sessionId'}, 'status': {'sessionId'},
+        'release': {'port', 'force'},
         'xmodem-start': {'sessionId', 'generation', 'requestId', 'direction', 'size', 'blockSize', 'checksum'},
         'xmodem-upload': {'sessionId', 'transferId', 'offset', 'data'},
         'xmodem-run': {'sessionId', 'transferId'},
@@ -123,25 +150,42 @@ class SerialService:
         self.sessions = {}
         self.requests = {}
         self._closed = False
+        self.port_configs = {}
         config = config_storage.read() if config_storage is not None else None
         try:
             if config is None:
                 config = json.loads(self.config_path.read_text(encoding='utf-8'))
+            if not isinstance(config, dict):
+                config = {}
             self.remote_allowed = config.get('remoteAllowed') is True
+            ports = config.get('ports')
+            if isinstance(ports, dict):
+                for name, values in ports.items():
+                    if not isinstance(name, str) or not isinstance(values, dict):
+                        continue
+                    try:
+                        self.port_configs[name.upper()] = validate_config(values)
+                    except ValueError:
+                        continue
         except (OSError, ValueError, AttributeError):
             self.remote_allowed = False
+
+    def _save_config(self):
+        payload = {'remoteAllowed': self.remote_allowed,
+                   'ports': {port: dict(values) for port, values in self.port_configs.items()}}
+        if self.config_storage is not None:
+            self.config_storage.write(payload)
+        else:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.config_path.with_suffix('.tmp')
+            temporary.write_text(json.dumps(payload), encoding='utf-8')
+            temporary.replace(self.config_path)
 
     def set_remote_permission(self, allowed):
         if type(allowed) is not bool:
             raise ValueError('权限值必须为布尔值')
-        if self.config_storage is not None:
-            self.config_storage.write({'remoteAllowed': allowed})
-        else:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.config_path.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'remoteAllowed': allowed}), encoding='utf-8')
-            temporary.replace(self.config_path)
         self.remote_allowed = allowed
+        self._save_config()
         if not allowed:
             self.close_owner(remote_only=True)
         return self._result({'remoteAllowed': allowed})
@@ -150,16 +194,36 @@ class SerialService:
     def _result(data):
         return dict(success=True, output='', data=data)
 
+    def _active_holder(self, slot, now=None):
+        """当前有效的写锁持有者接入；无人持有或租约已过期返回 None。"""
+        if not slot.get('writeOwner'):
+            return None
+        if slot['leaseUntil'] <= (time.monotonic() if now is None else now):
+            return None
+        return self.sessions.get(slot['writeOwner'])
+
+    def _lock_error(self, slot, holder):
+        remaining = max(0, int(round((slot['leaseUntil'] - time.monotonic()) * 1000)))
+        seconds = max(1, (remaining + 999) // 1000)
+        label = 'GUI' if holder['caller'] == 'gui' else 'Agent'
+        return SerialLockError(
+            f'串口写锁由 {label} 持有，约 {seconds} 秒后可写；可显式接管立即抢占',
+            holder=holder['caller'], retry_after_ms=remaining, generation=slot['generation'])
+
     def _view(self, handle):
         slot = handle['slot']
-        controller = self.sessions.get(slot['controller'])
+        holder = self._active_holder(slot)
+        locked = bool(holder) and holder['id'] != handle['id']
+        remaining = max(0, int(round((slot['leaseUntil'] - time.monotonic()) * 1000))) if locked else 0
         return dict(sessionId=handle['id'], port=slot['port'], config=slot['config'],
             state=slot['state'], error=slot['error'], generation=slot['generation'],
             controlRevision=slot['controlRevision'], firstCursor=slot['total']-len(slot['history']),
-            controller=controller['caller'] if controller else '',
-            writable=slot['controller'] == handle['id'], nextCursor=slot['total'],
+            writeHolder=holder['caller'] if holder else '',
+            writeLocked=locked, writeRetryAfterMs=remaining,
+            writable=not locked, nextCursor=slot['total'],
             shared=sum(h['slot'] is slot and not h['closed'] for h in self.sessions.values()) > 1,
-            serialConfigProtocol=1, closed=handle['closed'], xmodem=slot['transfer'].view() if slot.get('transfer') else None)
+            serialConfigProtocol=1, serialLockProtocol=2, closed=handle['closed'],
+            xmodem=slot['transfer'].view() if slot.get('transfer') else None)
 
     def _handle(self, args, owner, caller, *, allow_closed=False):
         identifier = args.get('sessionId')
@@ -171,24 +235,47 @@ class SerialService:
         handle['slot']['activity'] = time.monotonic()
         return handle
 
-    def call_for_context(self, action, args, *, owner='local', caller='agent'):
+    def call_for_context(self, action, args, *, owner='local', caller='agent', connection=''):
         # 注册表锁覆盖本调用与撤销权限；读线程仅短时持锁更新字节历史。
-        if action not in self.FIELDS or set(args) - self.FIELDS[action]:
+        if action not in self.FIELDS:
+            raise ValueError('串口动作或参数无效，禁止传入 caller/owner 等身份字段')
+        unknown = set(args) - self.FIELDS[action]
+        if action == 'open':
+            # 串口参数归属端口；旧调用方仍可能携带参数，忽略而不报错。
+            unknown -= set(DEFAULTS)
+        if unknown:
             raise ValueError('串口动作或参数无效，禁止传入 caller/owner 等身份字段')
         if action == 'config':
             return self._result({'defaults': DEFAULTS, 'remoteAllowed': self.remote_allowed,
+                'portConfigs': {port: dict(values) for port, values in self.port_configs.items()},
                 'formats': ['text', 'hex', 'base64'], 'protocols': ['raw', 'xmodem'], 'xmodem': True,
                 'xmodemMaxBytes': MAX_FILE, 'xmodemChunkBytes': CHUNK})
         if action == 'ports':
             ports = self.port_source()
-            return self._result({'ports': [{**p, 'opened': p['port'].upper() in self.ports}
-                                           for p in ports]})
+            active = {}
+            for handle in self.sessions.values():
+                if handle['closed']:
+                    continue
+                entry = active.setdefault(handle['slot']['port'], [0, set()])
+                entry[0] += 1
+                entry[1].add(handle['caller'])
+            result = []
+            for item in ports:
+                port = item['port'].upper()
+                session_count, callers = active.get(port, (0, set()))
+                slot = self.ports.get(port)
+                result.append({**item, 'opened': slot is not None,
+                    'config': dict(slot['config']) if slot else dict(self.port_configs.get(port) or DEFAULTS),
+                    'sessions': session_count, 'callers': sorted(callers)})
+            return self._result({'ports': result})
         if action == 'open':
             return self._open(args, owner, caller)
+        if action == 'release':
+            return self._release(args, owner, caller)
         handle = self._handle(args, owner, caller, allow_closed=action in ('read', 'status', 'close'))
         slot = handle['slot']
         if action.startswith('xmodem-'):
-            return self._xmodem(action, args, handle)
+            return self._xmodem(action, args, handle, connection)
         if action == 'status':
             return self._result(self._view(handle))
         if action == 'read':
@@ -211,19 +298,17 @@ class SerialService:
         if slot.get('transfer') and slot['transfer'].active:
             raise RuntimeError('XMODEM 正在准备或传输，普通输入和控制暂不可用')
         if action == 'configure':
-            return self._configure(args, handle)
+            return self._configure(args, handle, connection)
         if action == 'control':
             operation = args.get('operation')
             if operation not in ('take', 'release'):
                 raise ValueError('控制操作必须为 take/release')
-            if args.get('generation') != slot['generation']:
-                raise PermissionError('控制代次已变化，请先读取状态')
             if operation == 'take':
-                self._claim(handle)
-            elif slot['controller'] == handle['id']:
-                self._controller(slot, '')
+                if args.get('generation') != slot['generation']:
+                    raise SerialGenerationError('控制代次已变化，请先读取状态', slot['generation'])
+                self._take_write(handle, connection)
             else:
-                raise PermissionError('当前接入没有输入权')
+                self._release_for(handle, connection, args.get('generation'))
             return self._result(self._view(handle))
         raw = input_bytes(args)
         delay_ms = args.get('interCharDelayMs', 0)
@@ -231,13 +316,10 @@ class SerialService:
             raise ValueError('字符间隔必须为 0～20 ms 的整数')
         if delay_ms and len(raw) > 2048:
             raise ValueError('启用字符间隔时单次最多发送 2048 字节')
-        # GUI 仍须携带当前代次，防止旧窗口的排队输入越过交还边界。
+        # 仍须携带当前代次，防止旧窗口的排队输入越过接管/交还边界。
         if args.get('generation') != slot['generation']:
-            raise PermissionError('控制代次已变化，请先读取状态，旧输入未发送')
-        if caller == 'gui':
-            self._claim(handle)
-        if slot['controller'] != handle['id']:
-            raise PermissionError('输入权由其他接入持有；GUI 输入优先，请申请控制权')
+            raise SerialGenerationError('控制代次已变化，请先读取状态，旧输入未发送', slot['generation'])
+        self._acquire_write(handle, connection)
         try:
             if delay_ms and len(raw) > 1:
                 if args.get('format', 'text') == 'text':
@@ -261,7 +343,78 @@ class SerialService:
         except Exception as exc:
             self._stop_slot(slot, str(exc))
             raise RuntimeError(f'串口写入失败，可能已发送部分字节，不会自动重发：{exc}') from exc
+        self._renew_write(slot, connection)
         return self._result({**self._view(handle), 'writtenBytes': written})
+
+    def _acquire_write(self, handle, connection=''):
+        """写入前取得写锁：空闲时自动取短租约；被其他接入持有时返回结构化错误。"""
+        slot = handle['slot']
+        holder = self._active_holder(slot)
+        if holder is not None and holder['id'] != handle['id']:
+            raise self._lock_error(slot, holder)
+        if holder is None:
+            # 自动取得不推进代次：同一接入的连续写入必须还能使用原代次。
+            slot['writeOwner'] = handle['id']
+            slot['leaseKind'] = 'write'
+            slot['leaseUntil'] = time.monotonic() + WRITE_LEASE_S
+        slot['writeToken'] = connection or ''
+
+    def _renew_write(self, slot, connection=''):
+        seconds = HOLD_LEASE_S if slot.get('leaseKind') == 'hold' else WRITE_LEASE_S
+        slot['leaseUntil'] = time.monotonic() + seconds
+        slot['writeToken'] = connection or ''
+
+    def _take_write(self, handle, connection=''):
+        """显式抢占写锁并取长租约；持有者变化时推进代次与控制版本。"""
+        slot = handle['slot']
+        if slot.get('transfer') and slot['transfer'].active and slot.get('transferOwner') != handle['id']:
+            raise PermissionError('XMODEM 传输期间不能抢占写锁')
+        holder = self._active_holder(slot)
+        changed = holder is None or holder['id'] != handle['id']
+        slot['writeOwner'] = handle['id']
+        slot['leaseKind'] = 'hold'
+        slot['leaseUntil'] = time.monotonic() + HOLD_LEASE_S
+        slot['writeToken'] = connection or ''
+        if changed:
+            slot['generation'] = uuid.uuid4().hex
+            slot['controlRevision'] += 1
+
+    def _release_write(self, slot, *, bump=True):
+        if not slot.get('writeOwner'):
+            return False
+        slot['writeOwner'] = ''
+        slot['leaseKind'] = ''
+        slot['leaseUntil'] = 0.0
+        slot['writeToken'] = ''
+        if bump:
+            slot['generation'] = uuid.uuid4().hex
+            slot['controlRevision'] += 1
+        return True
+
+    def _release_for(self, handle, connection, generation):
+        slot = handle['slot']
+        if connection:
+            # 连接断开清理：凭连接令牌释放该连接自己持有的写锁，不依赖代次；
+            # 锁已被其他连接接管时静默跳过，且不推进代次（避免打断仍有效的写入）。
+            if slot.get('writeOwner') == handle['id'] and slot.get('writeToken') == connection:
+                self._release_write(slot, bump=False)
+            return
+        if generation != slot['generation']:
+            raise SerialGenerationError('控制代次已变化，请先读取状态', slot['generation'])
+        if slot.get('writeOwner') != handle['id']:
+            raise PermissionError('当前接入没有写锁')
+        self._release_write(slot)
+
+    def release_write_lock(self, session_id, connection=''):
+        """Agent 连接断开：仅释放该连接自己持有的写锁，不关闭接入、不释放物理串口。"""
+        with self._lock:
+            handle = self.sessions.get(session_id)
+            if not handle or handle['closed']:
+                return False
+            slot = handle['slot']
+            if slot.get('writeOwner') != handle['id'] or slot.get('writeToken') != (connection or ''):
+                return False
+            return self._release_write(slot, bump=False)
 
     @staticmethod
     def _transport_settings(config):
@@ -270,15 +423,16 @@ class SerialService:
             'rtscts': config['flowcontrol'] == 'rtscts',
             'dsrdtr': config['flowcontrol'] == 'dsrdtr'}
 
-    def _configure(self, args, handle):
+    def _configure(self, args, handle, connection=''):
         slot = handle['slot']
-        config = validate_config({**slot['config'], **args})
-        if handle['caller'] != 'gui' or slot['controller'] != handle['id']:
-            raise PermissionError('仅持有输入权的GUI接入可修改连接参数')
+        if handle['caller'] != 'gui':
+            raise PermissionError('仅GUI接入可修改连接参数')
+        holder = self._active_holder(slot)
+        if holder is not None and holder['id'] != handle['id']:
+            raise self._lock_error(slot, holder)
         if args.get('generation') != slot['generation']:
-            raise PermissionError('控制代次已变化，连接参数未修改')
-        if any(not h['closed'] and h['slot'] is slot and h is not handle for h in self.sessions.values()):
-            raise PermissionError('COM仍有其他接入，请先关闭其他接入后修改连接参数')
+            raise SerialGenerationError('控制代次已变化，连接参数未修改', slot['generation'])
+        config = validate_config({**slot['config'], **args})
         if config == slot['config']:
             return self._result(self._view(handle))
         transport, old = slot['transport'], slot['config']
@@ -295,11 +449,18 @@ class SerialService:
                 raise RuntimeError(slot['error']) from exc
             raise RuntimeError(f'连接参数应用失败，已恢复原配置：{exc}') from exc
         slot['config'] = config
+        self.port_configs[slot['port']] = dict(config)
+        self._save_config()
         slot['generation'] = uuid.uuid4().hex
         slot['controlRevision'] += 1
+        if holder is None:
+            slot['writeOwner'] = handle['id']
+            slot['leaseKind'] = 'write'
+            slot['leaseUntil'] = time.monotonic() + WRITE_LEASE_S
+            slot['writeToken'] = connection or ''
         return self._result(self._view(handle))
 
-    def _xmodem(self, action, args, handle):
+    def _xmodem(self, action, args, handle, connection=''):
         slot = handle['slot']
         transfer = slot.get('transfer')
         if action == 'xmodem-start':
@@ -319,7 +480,7 @@ class SerialService:
             if transfer and (transfer.active or (transfer.thread and transfer.thread.is_alive())):
                 raise RuntimeError('该串口已有XMODEM任务')
             if slot['state'] != 'running' or args.get('generation') != slot['generation']:
-                raise PermissionError('连接或控制代次已变化，请读取状态')
+                raise SerialGenerationError('连接或控制代次已变化，请读取状态', slot['generation'])
             direction, size = args.get('direction'), args.get('size', 0)
             block, checksum = args.get('blockSize', 128), args.get('checksum', 'crc')
             if direction not in ('send', 'receive') or type(size) is not int or not 0 <= size <= MAX_FILE:
@@ -328,7 +489,7 @@ class SerialService:
                 raise ValueError('分包或校验选项无效')
             if slot['config']['bytesize'] != 8 or slot['config']['flowcontrol'] == 'xonxoff':
                 raise ValueError('XMODEM要求8数据位且关闭XON/XOFF软件流控')
-            self._claim(handle)
+            self._take_write(handle, connection)
             next_transfer = Transfer(direction, size, block, checksum, request)
             if transfer:
                 transfer.dispose()
@@ -413,22 +574,30 @@ class SerialService:
                 if transfer.closed or transfer.state != 'succeeded' or transfer.direction == 'send':
                     transfer.file.close()
 
-    @staticmethod
-    def _controller(slot, identifier):
-        if slot['controller'] != identifier:
-            slot['controller'] = identifier
-            slot['generation'] = uuid.uuid4().hex
-            slot['controlRevision'] += 1
-
-    def _claim(self, handle):
-        slot = handle['slot']
-        current = self.sessions.get(slot['controller'])
-        if slot.get('transfer') and slot['transfer'].active and slot.get('transferOwner') != handle['id']:
-            raise PermissionError('XMODEM 传输期间不能抢占输入权')
-        if current and current['id'] != handle['id']:
-            if handle['caller'] != 'gui' or current['caller'] == 'gui':
-                raise PermissionError('串口已有输入控制者；GUI 优先于 Agent，其他 GUI 请先交还')
-        self._controller(slot, handle['id'])
+    def _release(self, args, owner, caller):
+        """关闭指定 COM 的口上接入：默认释放本调用者的全部接入，force 释放全部接入。"""
+        port = args.get('port')
+        if not isinstance(port, str) or not re.fullmatch(r'COM[1-9][0-9]*', port, re.I):
+            raise ValueError('请选择有效 COM 端口')
+        port = port.upper()
+        force = args.get('force', False)
+        if type(force) is not bool:
+            raise ValueError('force 必须为布尔值')
+        slot = self.ports.get(port)
+        if slot is None:
+            raise ValueError('该 COM 未在 DevMux 中打开')
+        targets = [handle for handle in self.sessions.values()
+                   if not handle['closed'] and handle['slot'] is slot
+                   and (force or (handle['owner'] == owner and handle['caller'] == caller))]
+        for handle in targets:
+            self._detach(handle)
+        remaining = [handle for handle in self.sessions.values()
+                     if not handle['closed'] and handle['slot'] is slot]
+        self._prune()
+        return self._result({'port': port, 'released': len(targets),
+            'opened': self.ports.get(port) is slot,
+            'sessions': len(remaining),
+            'callers': sorted({handle['caller'] for handle in remaining})})
 
     def _open(self, args, owner, caller):
         if self._closed:
@@ -437,22 +606,20 @@ class SerialService:
         if not isinstance(port, str) or not re.fullmatch(r'COM[1-9][0-9]*', port, re.I):
             raise ValueError('请选择有效 COM 端口')
         port = port.upper()
-        config = validate_config(args)
         request = args.get('requestId')
         if not isinstance(request, str) or not re.fullmatch('[a-f0-9]{32}', request):
             raise ValueError('open 必须提供 32 位十六进制 requestId，超时后查询原请求，不重复打开')
         key = (owner, caller, request)
         if key in self.requests:
             handle = self.sessions[self.requests[key]]
-            if handle['slot']['port'] != port or handle['slot']['config'] != config:
-                raise ValueError('requestId 已用于不同串口配置')
+            if handle['slot']['port'] != port:
+                raise ValueError('requestId 已用于其他串口')
             return self._result(self._view(handle))
         if sum(not h['closed'] for h in self.sessions.values()) >= MAX_SESSIONS:
             raise RuntimeError('串口接入已达上限')
         slot = self.ports.get(port)
-        if slot and slot['config'] != config:
-            raise RuntimeError('该 COM 已打开且参数不同，请先关闭已有连接')
         if not slot:
+            config = dict(self.port_configs.get(port) or DEFAULTS)
             if len(self.ports) >= MAX_PORTS:
                 raise RuntimeError('串口连接已达上限')
             if port not in {p['port'].upper() for p in self.port_source()}:
@@ -462,17 +629,14 @@ class SerialService:
             except Exception as exc:
                 raise RuntimeError(f'无法打开 {port}，请检查占用、驱动和参数：{exc}') from exc
             slot = dict(port=port, config=config, transport=transport, state='running', error='',
-                history=bytearray(), total=0, activity=time.monotonic(), controller='',
+                history=bytearray(), total=0, activity=time.monotonic(),
+                writeOwner='', leaseKind='', leaseUntil=0.0, writeToken='',
                 generation=uuid.uuid4().hex, controlRevision=0, stop=threading.Event(), thread=None,
                 transfer=None, transferOwner='')
             self.ports[port] = slot
         handle = dict(id=uuid.uuid4().hex, slot=slot, owner=owner, caller=caller, closed=False, transferRequests={})
         self.sessions[handle['id']] = handle
         self.requests[key] = handle['id']
-        current = self.sessions.get(slot['controller'])
-        if (not slot.get('transfer') or not slot['transfer'].active) and (
-                not current or (caller == 'gui' and current['caller'] == 'agent')):
-            self._claim(handle)
         if slot['thread'] is None:
             slot['thread'] = threading.Thread(target=self._read_loop, args=(slot,), daemon=True,
                                              name='COM-reader-'+port)
@@ -520,7 +684,8 @@ class SerialService:
             transfer.dispose()
         slot['stop'].set()
         slot.update(state='disconnected' if reason else 'closed', error=reason)
-        self._controller(slot, '')
+        if slot.get('writeOwner'):
+            self._release_write(slot)
         if self.ports.get(slot['port']) is slot:
             self.ports.pop(slot['port'])
         try:
@@ -536,8 +701,8 @@ class SerialService:
             transfer.dispose()
             if transfer.thread is None:
                 transfer.state, transfer.phase = 'cancelled', '接入已关闭'
-        if slot['controller'] == handle['id']:
-            self._controller(slot, '')
+        if slot.get('writeOwner') == handle['id']:
+            self._release_write(slot, bump=False)
         if not any(not h['closed'] and h['slot'] is slot for h in self.sessions.values()):
             self._stop_slot(slot)
 

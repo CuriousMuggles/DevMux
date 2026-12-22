@@ -2,6 +2,7 @@
 import re
 
 from extension_tools import RemoteToolError, remote_call
+from tool_errors import lock_fields
 
 
 def action(description, properties=None, required=()):
@@ -21,29 +22,27 @@ DB_PLAN = {'toolDir': STRING, 'files': STRINGS, 'selected': STRINGS, 'platform':
         'additionalProperties': False}, 'serial': STRING, 'pythonPath': STRING, 'fastbootPath': STRING}
 DESCRIPTIONS = {
     'serial': {
-        'config': action('读取串口默认参数和独立权限；支持原始字节与XMODEM文件传输'),
-        'ports': action('枚举所选电脑连接的 COM 口，不打开端口'),
-        'open': action('打开或共用 COM 连接；默认921600/8/N/1，GUI输入优先；超时用同一requestId查询',
-            {'port': STRING, 'requestId': {'type': 'string', 'pattern': '^[a-f0-9]{32}$'},
-             'baudrate': {'type': 'integer', 'minimum': 1, 'maximum': 12000000},
-             'bytesize': {'type': 'integer', 'enum': [5, 6, 7, 8]},
-             'parity': {'type': 'string', 'enum': ['N', 'E', 'O', 'M', 'S']},
-             'stopbits': {'type': 'number', 'enum': [1, 1.5, 2]},
-             'flowcontrol': {'type': 'string', 'enum': ['none', 'xonxoff', 'rtscts', 'dsrdtr']},
-             'dtr': {'type': 'boolean'}, 'rts': {'type': 'boolean'}}, ['port', 'requestId']),
+        'config': action('读取串口默认参数、端口配置和独立权限；支持原始字节与XMODEM文件传输'),
+        'ports': action('枚举所选电脑连接的 COM 口及其配置，不打开端口'),
+        'open': action('打开或共用 COM 连接；参数由 DevMux 端口配置决定（默认921600/8/N/1），支持GUI与Agent并发读写；超时用同一requestId查询',
+            {'port': STRING, 'requestId': {'type': 'string', 'pattern': '^[a-f0-9]{32}$'}}, ['port', 'requestId']),
         'read': action('无损base64输出和字节游标；droppedBytes表示历史裁剪，不自动补发',
             {'sessionId': STRING, 'cursor': {'type': 'integer', 'minimum': 0},
              'limit': {'type': 'integer', 'minimum': 1, 'maximum': 65536}}, ['sessionId']),
-        'status': action('查看连接、输入权和当前generation；观察输出不代表取得输入权', {'sessionId': STRING}, ['sessionId']),
-        'write': action('按原始字节发送text/hex/base64；必须携带generation，GUI接管后旧输入拒绝；超时禁止重发',
+        'status': action('查看连接、写锁持有者与当前generation；writeLocked 表示被其他接入占用',
+            {'sessionId': STRING}, ['sessionId']),
+        'write': action('按原始字节发送text/hex/base64；必须携带generation；写锁由其他接入持有时返回 lock 字段（code/holder/retryAfterMs/generation），超时禁止重发',
             {'sessionId': STRING, 'generation': STRING, 'data': STRING,
              'format': {'type': 'string', 'enum': ['text', 'hex', 'base64']},
              'encoding': {'type': 'string', 'enum': ['utf-8', 'gbk', 'ascii', 'latin-1']}},
             ['sessionId', 'generation', 'data']),
-        'control': action('take申请输入权（不能抢GUI/其他Agent）；release交还，需当前generation',
+        'control': action('take 显式长租约并抢占写锁；release 立即交还写锁；需当前generation',
             {'sessionId': STRING, 'generation': STRING, 'operation': {'type': 'string', 'enum': ['take', 'release']}},
             ['sessionId', 'generation', 'operation']),
-        'close': action('释放自己的接入；最后一个接入释放物理COM，不关闭其他接入', {'sessionId': STRING}, ['sessionId'])},
+        'configure': action('修改端口连接参数；仅 GUI 可调用，Agent 调用会被拒绝'),
+        'close': action('释放自己的接入；最后一个接入释放物理COM，不关闭其他接入', {'sessionId': STRING}, ['sessionId']),
+        'release': action('按端口关闭并释放 COM 占用：默认只释放本调用者在该口的全部接入；force=true 释放该口全部接入（含 GUI 与其他 Agent），最后一个接入关闭时释放物理 COM',
+            {'port': STRING, 'force': {'type': 'boolean'}}, ['port'])},
     'relay': {
         'config': action('读取继电器配置与状态'),
         'save': action('保存执行端工具目录，不控制触点', {'toolDir': STRING}, ['toolDir']),
@@ -110,7 +109,7 @@ def describe(tool, actions, *, remote_capable=True):
     return result
 
 
-async def invoke(api, name, args):
+async def invoke(api, name, args, connection=''):
     manager = api.manager
     if name == 'extensions_list':
         target=api.resolve(args.get('target','computer:local'),'computer')
@@ -150,14 +149,30 @@ async def invoke(api, name, args):
         identifier = arguments.get('requestId')
         if not isinstance(identifier, str) or not re.fullmatch('[a-f0-9]{32}', identifier):
             raise ValueError('该动作必须提供32位十六进制 requestId，用于超时查询和防重复')
+    extra = {'connection': connection} if connection else {}
     try:
         if target['local']:
-            result = await manager._run_blocking(manager.extension_tools.call, tool, operation, arguments)
+            result = await manager._run_blocking(manager.extension_tools.call, tool, operation, arguments, **extra)
         else:
-            result = await manager._run_blocking(remote_call, manager.relay, target['nodeId'], tool, operation, arguments)
+            result = await manager._run_blocking(remote_call, manager.relay, target['nodeId'], tool, operation, arguments, **extra)
     except RemoteToolError as exc:
         result = {'success': False, 'output': str(exc), 'operationUncertain': exc.operation_uncertain,
                   'data': {'requestId': arguments.get('requestId'), 'jobId': arguments.get('jobId')}}
+        if exc.lock:
+            result['lock'] = dict(exc.lock)
+        if exc.generation:
+            result['generation'] = exc.generation
+    except Exception as exc:
+        fields = lock_fields(exc)
+        generation = getattr(exc, 'generation', '')
+        if fields is None and not (isinstance(generation, str) and generation):
+            raise
+        result = {'success': False, 'output': str(exc), 'operationUncertain': False,
+                  'data': {'requestId': arguments.get('requestId'), 'jobId': arguments.get('jobId')}}
+        if fields:
+            result['lock'] = fields
+        if isinstance(generation, str) and generation:
+            result['generation'] = generation
     if operation == 'capabilities' and result.get('success'):
         data = result['data']
         remote_capable=data.get('remoteCapable',True)

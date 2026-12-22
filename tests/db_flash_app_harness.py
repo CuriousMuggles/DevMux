@@ -68,6 +68,9 @@ async def main():
     # 包括后端重启的工厂也固定为假执行器，回归不能操作设备。
     server.RealExecutor = lambda: SimulationExecutor(delay=.12)
     manager = server.ManagerServer()
+    # 页面启动会触发插件更新检查，联网拉清单期间会占住 WS 消息循环；
+    # 隔离它，避免网络状况把等待预算耗尽。
+    manager.plugin_updater.check = lambda force=False: {'updates': [], 'blocked': [], 'checkedAt': None, 'source': None}
     manager.db_flash = DBFlashService(SimulationExecutor(delay=.12), manager._broadcast_async)
     http = server.start_http_server()
 

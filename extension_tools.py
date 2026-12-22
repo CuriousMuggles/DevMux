@@ -8,7 +8,7 @@ class ExtensionTools:
         self.services = dict(services)
         self.plugin_manager = None
 
-    def call(self, tool, action, arguments=None, *, remote=False, authorize=None, caller='agent'):
+    def call(self, tool, action, arguments=None, *, remote=False, authorize=None, caller='agent', connection=''):
         if tool == '__plugin_catalog__':
             if not remote or authorize is None or self.plugin_manager is None:
                 raise PermissionError('插件管理仅允许已验证的远程连接')
@@ -52,7 +52,7 @@ class ExtensionTools:
                 if remote and not owner:
                     raise PermissionError('远程接入缺少已验证的主控身份')
                 return service.call_for_context(action, arguments,
-                    owner=owner if remote else 'local', caller=caller)
+                    owner=owner if remote else 'local', caller=caller, connection=connection)
             if hasattr(service, 'call_for_owner'):
                 if remote and not owner:
                     raise PermissionError('远程任务缺少已验证的主控身份')
@@ -66,7 +66,7 @@ class ExtensionTools:
                 service.close_owner(owner, remote_only=owner is None)
 
 
-def remote_call(controller, node_id, tool, action, arguments, *, caller='agent'):
+def remote_call(controller, node_id, tool, action, arguments, *, caller='agent', connection=''):
     node = controller.node
     if node is None or node.role != relay.ROLE_MASTER:
         raise RuntimeError('请在主控端启用并确认跨机中转连接')
@@ -84,6 +84,8 @@ def remote_call(controller, node_id, tool, action, arguments, *, caller='agent')
             clients=getattr(controller,'_serial_clients',{})
             client=clients.get(key)
         if client is not None and client.node is node:
+            if connection and getattr(client,'connection','')!=connection:
+                client.connection=connection
             if action=='read':return dict(success=True,output='',data=client.read(arguments))
             if action in ('write','control','close'):
                 data=client.send(action,arguments)
@@ -93,19 +95,25 @@ def remote_call(controller, node_id, tool, action, arguments, *, caller='agent')
                 return dict(success=True,output='',data=data)
     result = node.submit(peer, relay.KIND_EXTENSION_TOOL,
         payload={'tool': tool, 'action': action, 'args': arguments, 'caller': caller,
-                 **({'serialStreamProtocol':1} if tool=='serial' and action=='open' else {})}, timeout=40, ttl_s=40)
+                 **({'connection': connection} if connection else {}),
+                 **({'serialStreamProtocol':1, 'serialLockProtocol':2} if tool=='serial' and action=='open' else {})},
+        timeout=40, ttl_s=40)
     if result.status != relay.STATUS_OK:
         reason = result.error or '远程扩展工具执行失败'
         if '未实现该请求类型' in reason:
             reason += '；请升级从机'
         if result.extra.get('localTimeout'):
             reason += '；结果未确认，不会自动重试'
-        raise RemoteToolError(reason, uncertain=bool(result.extra.get('localTimeout')))
+        raise RemoteToolError(reason, uncertain=bool(result.extra.get('localTimeout')),
+                              lock=result.extra.get('lock'), generation=result.extra.get('generation') or '')
     data = result.extra.get('data')
     if not isinstance(data, dict):
         raise RuntimeError('从机未返回扩展工具结果，请升级从机')
     opened=data.get('data',{})
-    if tool=='serial' and action=='open' and opened.get('serialStreamProtocol')==1:
+    if tool=='serial' and action=='open':
+        # 锁语义只支持与主控同版本从机，协议不匹配直接报错，不降级回旧行为。
+        if opened.get('serialStreamProtocol')!=1 or opened.get('serialLockProtocol')!=2:
+            raise RuntimeError('从机版本不匹配，请升级从机')
         import re
         from serial_stream import MasterSerialStream, push_enabled
         identifier=opened.get('sessionId','')
@@ -119,10 +127,13 @@ def remote_call(controller, node_id, tool, action, arguments, *, caller='agent')
             key=(node_id,identifier,caller)
             client=controller._serial_clients.get(key)
             if client is None:
-                client=MasterSerialStream(node,peer,opened,caller,push=pushing,sink=sink)
+                client=MasterSerialStream(node,peer,opened,caller,push=pushing,sink=sink,connection=connection)
                 controller._serial_clients[key]=client
-            elif pushing and not client.push:
-                client.push=True;client.sink=sink
+            else:
+                if connection and getattr(client,'connection','')!=connection:
+                    client.connection=connection
+                if pushing and not client.push:
+                    client.push=True;client.sink=sink
         if pushing and client.push:opened['serialPushProtocol']=1
         client.start()
     return data

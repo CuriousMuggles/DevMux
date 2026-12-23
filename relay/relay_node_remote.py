@@ -279,6 +279,8 @@ class NodeRemoteMixin:
         payload: Optional[dict] = None,
         timeout: float = DEFAULT_ADB_TIMEOUT_S,
         ttl_s: Optional[float] = None,
+        reuse_request=None,
+        probe_out: Optional[dict] = None,
     ) -> relay.Result:
         """向某个从机投递一条请求并等待结果。
 
@@ -336,6 +338,18 @@ class NodeRemoteMixin:
         if record and record.is_paired and not record.connectionId:
             record = self.pairing.confirm(record.nodeId, peer_id=record.peerId,
                                          fingerprint=record.fingerprint, host=record.host)
+        if reuse_request is not None:
+            # 单飞复用：不重新写日志、不推进探针纪元，只等待原 reqId 的回执。
+            deadline = self.monotonic_clock() + max(0.0, float(timeout))
+            result = self._wait_request_result(
+                queue, reuse_request, target, deadline, use_journal, kind)
+            if result is None:
+                return relay.Result(
+                    reqId=reuse_request.reqId, status=relay.STATUS_ERROR,
+                    error=f'等待从机 {target} 响应超时（{timeout:g}s）',
+                    agentId=target, finishedAt=self._now_iso(), extra={'localTimeout': True},
+                )
+            return result
         request_payload = {**dict(payload or {}), 'sourceNodeId': self.node_id,
                            'targetNodeId': self._node_id_for(target),
                            'connectionId': record.connectionId if record else ''}
@@ -350,6 +364,12 @@ class NodeRemoteMixin:
         probe_epoch = None
         if is_probe and not self._clock_legacy:
             probe_epoch = self.session_clock.start_probe(target)
+        if probe_out is not None:
+            probe_out.update({
+                'request': request,
+                'probe_epoch': probe_epoch,
+                'expires_wall_ms': relay._epoch_ms(request.expiresAt),
+            })
         attempts = 0
         current = request
         while True:

@@ -231,22 +231,24 @@ class NodeRequestsMixin:
         expired = self._anchor_store.expired(deadline, self.monotonic_clock())
         return True if expired is None else expired
 
-    def _write_clock_unsynced(self, request, path: str) -> None:
-        self._write_result(
-            relay.Result(
-                reqId=request.reqId,
-                status=relay.STATUS_ERROR,
-                error=relay.CLOCK_UNSYNCED_MESSAGE,
-                agentId=self.peer_id,
-                finishedAt=self._now_iso(),
-                extra={
-                    'clockUnsynced': True,
-                    'reasonCode': relay.REASON_CLOCK_UNSYNCED,
-                    'retryable': True,
-                },
-            ),
-            path,
+    def _write_clock_unsynced(self, request, path: str, batch=None) -> None:
+        result = relay.Result(
+            reqId=request.reqId,
+            status=relay.STATUS_ERROR,
+            error=relay.CLOCK_UNSYNCED_MESSAGE,
+            agentId=self.peer_id,
+            finishedAt=self._now_iso(),
+            extra={
+                'clockUnsynced': True,
+                'reasonCode': relay.REASON_CLOCK_UNSYNCED,
+                'retryable': True,
+            },
         )
+        if batch is not None:
+            self._attach_recv_stamp(result)
+            batch.append((result, path))
+            return
+        self._write_result(result, path)
 
     def _request_clock_offset_ms(self, request) -> float:
         """本条请求的来源时钟相对本机的偏差（毫秒，对端 − 本机）。
@@ -293,6 +295,124 @@ class NodeRequestsMixin:
         stamps[request.reqId] = self._now_iso()
 
     # --- 从机：请求处理 ---
+    def _journal_req_id(self, path) -> str:
+        text = str(path or '')
+        return text[len('journal:'):] if text.startswith('journal:') else ''
+
+    def _pending_source_node(self, path, request) -> str:
+        """请求的来源实例键：优先 payload.sourceNodeId，其次 journal 路由目录名。"""
+        payload = request.payload or {}
+        source = str(payload.get('sourceNodeId') or '')
+        if source:
+            return source
+        req_id = self._journal_req_id(path)
+        runtime = getattr(self, '_journal_runtime', None)
+        if req_id and runtime is not None:
+            with runtime.lock:
+                row = runtime.db.execute('SELECT route FROM inbox WHERE id=?', (req_id,)).fetchone()
+            if row and row[0]:
+                return Path(str(row[0])).name
+        return str(Path(str(path)).parent)
+
+    def _fold_pending_journal(self, pending):
+        """折叠/丢弃 journal pending 中过时的控制请求，返回剩余列表。
+
+        - 探针类（免过期）按 (来源实例, 对端) 只保留日志顺序最后一条；
+        - 跨连接代次：request.payload.connectionId 已进入该来源配对记录的
+          retiredConnectionIds 时丢弃，执行前阻止过时副作用。
+        """
+        runtime = getattr(self, '_journal_runtime', None)
+        if not isinstance(self.queue, relay_journal.JournalQueue) or runtime is None:
+            return pending
+        probe_groups = {}
+        for path, request in pending:
+            if not str(path).startswith('journal:') or not self._expiry_exempt(request):
+                continue
+            key = (self._pending_source_node(path, request), str(request.peer or ''))
+            probe_groups.setdefault(key, []).append(request)
+        folded_ids = [request.reqId for items in probe_groups.values()
+                      if len(items) > 1 for request in items[:-1]]
+        remaining = pending
+        if folded_ids:
+            count = runtime.drop_pending(folded_ids)
+            if count:
+                sample = ', '.join(folded_ids[:5]) + (' 等' if len(folded_ids) > 5 else '')
+                self._emit('info', f'折叠过时探针 {count} 条：{sample}')
+            dropped = set(folded_ids)
+            remaining = [(path, request) for path, request in remaining
+                         if request.reqId not in dropped]
+        retired_ids = []
+        for path, request in remaining:
+            if not str(path).startswith('journal:'):
+                continue
+            connection_id = str((request.payload or {}).get('connectionId') or '')
+            if not connection_id:
+                continue
+            source = self._pending_source_node(path, request)
+            record = self.pairing.get(source) if source else None
+            if record is not None and connection_id in (record.retiredConnectionIds or ()):
+                retired_ids.append(request.reqId)
+        if retired_ids:
+            count = runtime.drop_pending(retired_ids)
+            if count:
+                sample = ', '.join(retired_ids[:5]) + (' 等' if len(retired_ids) > 5 else '')
+                self._emit('info', f'丢弃退役连接代次请求 {count} 条：{sample}')
+            dropped = set(retired_ids)
+            remaining = [(path, request) for path, request in remaining
+                         if request.reqId not in dropped]
+        return remaining
+
+    def _dispatch_pending(self, path, request, batch=None) -> None:
+        if request.reqId in self._inflight:
+            return
+        # 幂等：结果已存在说明处理过（或处理到一半崩了），不重复执行。
+        if self.queue.has_result(request.reqId):
+            self.queue.archive_file(path)
+            return
+        self._stamp_received(request)
+        offset = 0.0
+        if self._clock_legacy or not request.has_clock_fields:
+            # legacy 路径：偏移量推算 + 旧过期判定。
+            offset = self._request_clock_offset_ms(request)
+            if not self._expiry_exempt(request) and request.is_expired(offset_ms=offset):
+                self._write_expired(request, path, offset, batch)
+                return
+        else:
+            self._record_clock_probe(request)
+            if not self._expiry_exempt(request):
+                precheck = self._clock_source_precheck(request)
+                if precheck:
+                    if not self._clock_anchor_admit(request):
+                        # 钟差未知/失效：不 claim、不执行，归档原请求，等主控重握手重试。
+                        self._write_clock_unsynced(request, path, batch)
+                        self._emit('reject', f'等待时钟同步后重试 {request.reqId}（{request.kind}）')
+                        return
+                    if self._clock_anchor_expired(request):
+                        self._write_expired(request, path, 0.0, batch)
+                        return
+                # 预检不通过：不返回 clockUnsynced，交由 _authorize 走既有拒绝路径。
+        if isinstance(self.queue, relay_journal.JournalQueue) and not self.queue.claim_request(path, request):
+            return
+        self._inflight.add(request.reqId)
+        if request.kind in (relay.KIND_CHECK_CONNECTION, relay.KIND_CLOSE_CONNECTION):
+            executor = self._control_pool
+        elif request.kind in (relay.KIND_OPEN_SESSION, relay.KIND_WINDOWS, relay.KIND_EXTENSION_TOOL):
+            executor = self._terminal_pool
+        else:
+            executor = self._pool
+        executor.submit(self._serve_request, path, request)
+
+    def _flush_result_batch(self, batch) -> None:
+        if not batch:
+            return
+        if isinstance(self.queue, relay_journal.JournalQueue):
+            self.queue.write_results([result for result, _path in batch])
+        else:
+            for result, _path in batch:
+                self.queue.write_result(result)
+        for _result, path in batch:
+            self.queue.archive_file(path)
+
     def _process_requests(self) -> None:
         if self.control_journal and not isinstance(self.queue, relay_journal.JournalQueue):
             self.queue = self._journal_queue(self.peer_id)
@@ -304,59 +424,32 @@ class NodeRequestsMixin:
             for notice in notices - self._journal_notices:
                 self._emit('error', notice)
             self._journal_notices = notices
-        for path, request in pending:
-            if request.reqId in self._inflight:
-                continue
-            # 幂等：结果已存在说明处理过（或处理到一半崩了），不重复执行。
-            if self.queue.has_result(request.reqId):
-                self.queue.archive_file(path)
-                continue
-            self._stamp_received(request)
-            offset = 0.0
-            if self._clock_legacy or not request.has_clock_fields:
-                # legacy 路径：偏移量推算 + 旧过期判定。
-                offset = self._request_clock_offset_ms(request)
-                if not self._expiry_exempt(request) and request.is_expired(offset_ms=offset):
-                    self._write_expired(request, path, offset)
-                    continue
-            else:
-                self._record_clock_probe(request)
-                if not self._expiry_exempt(request):
-                    precheck = self._clock_source_precheck(request)
-                    if precheck:
-                        if not self._clock_anchor_admit(request):
-                            # 钟差未知/失效：不 claim、不执行，归档原请求，等主控重握手重试。
-                            self._write_clock_unsynced(request, path)
-                            self._emit('reject', f'等待时钟同步后重试 {request.reqId}（{request.kind}）')
-                            continue
-                        if self._clock_anchor_expired(request):
-                            self._write_expired(request, path, 0.0)
-                            continue
-                    # 预检不通过：不返回 clockUnsynced，交由 _authorize 走既有拒绝路径。
-            if isinstance(self.queue, relay_journal.JournalQueue) and not self.queue.claim_request(path, request):
-                continue
-            self._inflight.add(request.reqId)
-            if request.kind in (relay.KIND_CHECK_CONNECTION, relay.KIND_CLOSE_CONNECTION):
-                executor = self._control_pool
-            elif request.kind in (relay.KIND_OPEN_SESSION, relay.KIND_WINDOWS, relay.KIND_EXTENSION_TOOL):
-                executor = self._terminal_pool
-            else:
-                executor = self._pool
-            executor.submit(self._serve_request, path, request)
+        pending = self._fold_pending_journal(pending)
+        probes = [(path, request) for path, request in pending if self._expiry_exempt(request)]
+        others = [(path, request) for path, request in pending if not self._expiry_exempt(request)]
+        # 最新探针优先派发，不被过期判定与批量写盘阻塞。
+        for path, request in probes:
+            self._dispatch_pending(path, request)
+        batch = []
+        for path, request in others:
+            self._dispatch_pending(path, request, batch)
+        self._flush_result_batch(batch)
 
-    def _write_expired(self, request, path: str, offset_ms: float) -> None:
-        self._write_result(
-            relay.Result(
-                reqId=request.reqId, status=relay.STATUS_EXPIRED,
-                # 折算后仍过期时把钟差说出来，否则用户只能看到无法行动的"已过期"。
-                error='请求已过期，未执行' + (f'（两端时钟相差 {abs(offset_ms) / 1000:.0f} 秒，请对时）'
-                                         if abs(offset_ms) >= 5000 else ''),
-                agentId=self.peer_id,
-                finishedAt=self._now_iso(),
-            ),
-            path,
+    def _write_expired(self, request, path: str, offset_ms: float, batch=None) -> None:
+        result = relay.Result(
+            reqId=request.reqId, status=relay.STATUS_EXPIRED,
+            # 折算后仍过期时把钟差说出来，否则用户只能看到无法行动的"已过期"。
+            error='请求已过期，未执行' + (f'（两端时钟相差 {abs(offset_ms) / 1000:.0f} 秒，请对时）'
+                                     if abs(offset_ms) >= 5000 else ''),
+            agentId=self.peer_id,
+            finishedAt=self._now_iso(),
         )
         self._emit('reject', f'丢弃过期请求 {request.reqId}（{request.kind}）')
+        if batch is not None:
+            self._attach_recv_stamp(result)
+            batch.append((result, path))
+            return
+        self._write_result(result, path)
 
     def _serve_request(self, path: str, request: relay.Request) -> None:
         try:
@@ -1064,12 +1157,15 @@ class NodeRequestsMixin:
         回执的时刻配成四时间戳算钟差（见 ``relay_session_clock.handshake_offset_ms``）。
         旧主控忽略这个字段即可，不改变任何既有语义。
         """
+        self._attach_recv_stamp(result)
+        self.queue.write_result(result)
+        if request_path:
+            self.queue.archive_file(request_path)
+
+    def _attach_recv_stamp(self, result: relay.Result) -> None:
         stamps = getattr(self, '_recv_stamps', None)
         stamp = stamps.pop(result.reqId, '') if stamps else ''
         if stamp:
             if result.extra is None:
                 result.extra = {}
             result.extra.setdefault('recvAt', stamp)
-        self.queue.write_result(result)
-        if request_path:
-            self.queue.archive_file(request_path)

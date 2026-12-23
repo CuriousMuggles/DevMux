@@ -229,6 +229,85 @@ os._exit(17)
         self.assertEqual((self.root / 'side-effect.txt').read_text(encoding='utf-8'), 'once')
         self.assertTrue(outgoing.read_result(request.reqId).extra['outcomeUnknown'])
 
+    def test_drop_pending_cancels_atomically_without_publishing(self):
+        outgoing, incoming = self.queues()
+        requests = [self.request() for _ in range(3)]
+        for request in requests:
+            outgoing.submit(request)
+        pending = incoming.pending_requests()
+        self.assertEqual(len(pending), 3)
+        dropped = incoming.runtime.drop_pending([requests[0].reqId, requests[1].reqId, 'missing'])
+        self.assertEqual(dropped, 2)
+        rows = incoming.runtime.db.execute(
+            'SELECT id,state,result,published FROM inbox ORDER BY rowid').fetchall()
+        by_id = {row[0]: row for row in rows}
+        for request in requests[:2]:
+            _id, state, body, published = by_id[request.reqId]
+            result = json.loads(body)
+            self.assertEqual(state, 'done')
+            self.assertEqual(published, 1)
+            self.assertEqual(result['status'], relay.STATUS_CANCELLED)
+            self.assertIn('未执行', result['error'])
+            self.assertEqual(result['agentId'], 'target')
+            self.assertTrue(incoming.has_result(request.reqId))
+            self.assertIsNone(outgoing.read_result(request.reqId))
+        self.assertEqual(by_id[requests[2].reqId][1], 'pending')
+        self.assertEqual([request.reqId for _path, request in incoming.pending_requests()],
+                         [requests[2].reqId])
+        self.assertEqual(incoming.runtime.drop_pending([requests[0].reqId]), 0)
+        # running/已执行的记录不能被 drop_pending 改写。
+        path, request = incoming.pending_requests()[0]
+        self.assertTrue(incoming.claim_request(path, request))
+        self.assertEqual(incoming.runtime.drop_pending([request.reqId]), 0)
+        self.assertEqual(
+            incoming.runtime.db.execute('SELECT state FROM inbox WHERE id=?',
+                                        (request.reqId,)).fetchone()[0], 'running')
+
+    def test_write_results_batches_finish_and_flush_once(self):
+        outgoing, incoming = self.queues()
+        requests = [self.request() for _ in range(5)]
+        for request in requests:
+            outgoing.submit(request)
+        incoming.pending_requests()
+        results = [relay.Result(reqId=request.reqId, status=relay.STATUS_EXPIRED,
+                                error='请求已过期，未执行', agentId='target')
+                   for request in requests]
+        batch_calls = []
+        flush_calls = []
+        original_append_many = journal.Writer.append_many
+        original_flush = incoming.runtime.flush_results
+
+        def spy_append_many(self_writer, bodies):
+            batch_calls.append(list(bodies))
+            return original_append_many(self_writer, bodies)
+
+        def spy_flush(target):
+            flush_calls.append(target)
+            return original_flush(target)
+
+        with patch.object(journal.Writer, 'append_many', spy_append_many), \
+                patch.object(incoming.runtime, 'flush_results', spy_flush):
+            incoming.write_results(results)
+            incoming.write_results([])
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(len(batch_calls[0]), 5)
+        self.assertEqual(flush_calls, ['slave'])
+        rows = incoming.runtime.db.execute(
+            "SELECT id,state,published FROM inbox ORDER BY rowid").fetchall()
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(state == 'done' and published == 1 for _id, state, published in rows))
+        for request in requests:
+            reply = outgoing.read_result(request.reqId)
+            self.assertIsNotNone(reply)
+            self.assertEqual(reply.status, relay.STATUS_EXPIRED)
+
+    def test_write_results_falls_back_to_legacy_reply_for_non_journal(self):
+        _outgoing, incoming = self.queues()
+        legacy = relay.Result(reqId='legacy-only', status=relay.STATUS_OK, stdout='旧通道')
+        incoming.write_results([legacy])
+        self.assertTrue(Path(incoming.result_path('legacy-only')).exists())
+        self.assertEqual(incoming.read_result('legacy-only').stdout, '旧通道')
+
     def test_real_nodes_negotiate_and_legacy_fallback(self):
         for legacy in (False, True):
             with self.subTest(legacy=legacy):

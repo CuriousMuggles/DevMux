@@ -447,8 +447,8 @@ let results = [];
   record('状态刷新保留配对选择且解除可用', first('#relay-pairing').value === 'nd-b'
     && !first('#relay-unpair').disabled && first('#relay-pair').disabled);
   record('主控确认后明确提示自动验证，无需去从机操作', first('#relay-next-action').textContent.includes('自动接受')
-    && first('#relay-pairing').textContent.includes('主控已确认') && first('#relay-step-confirm').classList.contains('active'));
-  record('节点在线不误报通讯验证', relayVisibleState({...fixture, state: 'connected', servedSessions: []}) === '正在验证');
+    && first('#relay-pairing').textContent.includes('正在验证') && first('#relay-step-confirm').classList.contains('active'));
+  record('节点在线不误报通讯验证', relayVisibleState({...fixture, state: 'connected', servedSessions: []}) === '正在验证（自动重试）');
   updateRelayStatusUi();
   const lightColor = () => getComputedStyle(first('#status-relay .relay-status-dot')).backgroundColor;
   const yellowLight = lightColor();

@@ -21,6 +21,24 @@ from .relay_node_constants import (
 )
 
 
+class PendingProbe:
+    """主控内存中尚未终态的验证探针（单飞复用，进程重启自然清空）。"""
+
+    __slots__ = ('reqId', 'epoch', 'expires_wall_ms', 't1_wall', 't1_mono',
+                 'jump_counter', 'created_at', 'request')
+
+    def __init__(self, request, epoch, expires_wall_ms, t1_wall, t1_mono,
+                 jump_counter, created_at):
+        self.reqId = request.reqId
+        self.epoch = epoch
+        self.expires_wall_ms = float(expires_wall_ms or 0.0)
+        self.t1_wall = float(t1_wall)
+        self.t1_mono = float(t1_mono)
+        self.jump_counter = jump_counter
+        self.created_at = created_at
+        self.request = request
+
+
 class NodePairingMixin:
     """配对、信任与状态快照。依赖 ``RelayNode.__init__`` 建立的属性。"""
 
@@ -164,8 +182,24 @@ class NodePairingMixin:
                 lock = self._connection_verify_locks[peer_id] = threading.Lock()
             return lock
 
+    def _pending_probe_map(self) -> dict:
+        probes = getattr(self, '_pending_probes', None)
+        if probes is None:
+            probes = self._pending_probes = {}
+        return probes
+
+    def _clear_pending_probes(self, peer_id: str = '', node_id: str = '') -> None:
+        """清理指定对端的未终态验证探针缓存（断开/撤销/代次变化时调用）。"""
+        keys = {str(peer_id or ''), str(node_id or '')} - {''}
+        if not keys:
+            return
+        with self._io_lock:
+            probes = self._pending_probe_map()
+            for key in [item for item in probes if item[0] in keys]:
+                probes.pop(key, None)
+
     def _clear_connection_state(self, peer_id: str, *, node_id: str = '') -> None:
-        """终止连接状态：清 verified/degraded/退避，只剩连接记录本身。"""
+        """终止连接状态：清 verified/degraded/退避与待回执探针，只剩连接记录本身。"""
         keys = {str(peer_id or ''), str(node_id or '')} - {''}
         with self._io_lock:
             for key in keys:
@@ -177,6 +211,9 @@ class NodePairingMixin:
                 self._connection_last_result.pop(key, None)
                 self._connection_degraded_set().discard(key)
                 self._clock_force_after.pop(key, None)
+            probes = self._pending_probe_map()
+            for key in [item for item in probes if item[0] in keys]:
+                probes.pop(key, None)
             self._health = self._compute_health()
 
     def _handle_peer_identity_changed(self, peer_id: str, beat) -> None:
@@ -189,6 +226,7 @@ class NodePairingMixin:
             self._connection_degraded_set().discard(peer_id)
             self._connection_failures.pop(peer_id, None)
             self._connection_last_result.pop(peer_id, None)
+            self._clear_pending_probes(peer_id)
             self.session_clock.forget(peer_id)
             self._connection_checks[peer_id] = (
                 endpoint, relay.STATUS_ERROR, '对端身份已变化，需要重新确认连接',
@@ -335,15 +373,49 @@ class NodePairingMixin:
                 return previous[2]
             record = self.pairing.get(self._node_id_for(peer_id))
             generation = record.connectionId if record else ''
-            probe_epoch = None
-            if self.role == relay.ROLE_MASTER and not self._clock_legacy:
-                probe_epoch = self.session_clock.start_probe(peer_id)
+            key = (str(peer_id), endpoint, generation)
             jump_counter = self._wall_jump_monitor.jump_counter
-            t1_mono, t1_wall = self.monotonic_clock(), float(self.wall_clock())
-            result = self.submit(peer_id, relay.KIND_CHECK_CONNECTION, timeout=timeout)
+            now_wall_ms = float(self.wall_clock()) * 1000.0
+            with self._io_lock:
+                probes = self._pending_probe_map()
+                for other in [item for item in probes
+                              if item[0] == peer_id and item != key]:
+                    probes.pop(other, None)
+                probe = probes.get(key)
+                if probe is not None and (now_wall_ms >= probe.expires_wall_ms
+                                          or probe.jump_counter != jump_counter):
+                    probes.pop(key, None)
+                    probe = None
+            if probe is not None:
+                # 复用同一未终态探针：不写日志、不推进 probeEpoch，迟到回执仍可完成对时。
+                remaining_s = max(0.0, (probe.expires_wall_ms - now_wall_ms) / 1000.0)
+                wait_timeout = min(float(timeout), remaining_s)
+                probe_epoch = probe.epoch
+                probe_jump = probe.jump_counter
+                t1_mono, t1_wall = probe.t1_mono, probe.t1_wall
+                result = self.submit(peer_id, relay.KIND_CHECK_CONNECTION,
+                                     timeout=wait_timeout, reuse_request=probe.request)
+                if not (result.extra and result.extra.get('localTimeout')):
+                    # 任何回执（成功/拒绝/clockUnsynced）均为终态；其他终止结果也不再复用。
+                    with self._io_lock:
+                        self._pending_probe_map().pop(key, None)
+            else:
+                probe_jump = jump_counter
+                t1_mono, t1_wall = self.monotonic_clock(), float(self.wall_clock())
+                probe_out = {}
+                result = self.submit(peer_id, relay.KIND_CHECK_CONNECTION,
+                                     timeout=timeout, probe_out=probe_out)
+                probe_epoch = probe_out.get('probe_epoch')
+                created = probe_out.get('request')
+                if created is not None and result.extra and result.extra.get('localTimeout'):
+                    pending = PendingProbe(
+                        created, probe_epoch, probe_out.get('expires_wall_ms', 0.0),
+                        t1_wall, t1_mono, jump_counter, now_wall_ms)
+                    with self._io_lock:
+                        self._pending_probe_map()[key] = pending
             self._observe_handshake(peer_id, result, t1_wall, float(self.wall_clock()),
                                     t1_mono, self.monotonic_clock(),
-                                    probe_epoch=probe_epoch, jump_counter=jump_counter)
+                                    probe_epoch=probe_epoch, jump_counter=probe_jump)
             if result.ok and result.extra.get('nodeId') != self._node_id_for(peer_id):
                 result = relay.Result(reqId=result.reqId, status=relay.STATUS_ERROR,
                                       error='连接验证的对端实例不一致，请重新发现对端')
@@ -355,8 +427,12 @@ class NodePairingMixin:
                         or generation != (current.connectionId if current else '')):
                     # 旧实例、旧确认代次的回执不能清掉当前连接，也不能推迟新的验证。
                     return result
-                reason_code = str((result.extra or {}).get('reasonCode') or '')
-                self._connection_checks[peer_id] = (endpoint, result.status, result.error or '', reason_code)
+                extra = result.extra or {}
+                reason_code = str(extra.get('reasonCode') or '')
+                retryable = bool(extra.get('localTimeout') or extra.get('retryable')
+                                 or relay.REASON_RETRYABLE.get(reason_code, False))
+                self._connection_checks[peer_id] = (
+                    endpoint, result.status, result.error or '', reason_code, retryable)
                 now = self.monotonic_clock()
                 if result.ok and endpoint == self._connection_endpoint(peer_id):
                     # 验证成功：连接已可用，退避到 OK 间隔（带错峰）再复查。
@@ -385,6 +461,27 @@ class NodePairingMixin:
         finally:
             lock.release()
 
+    def _verify_pending(self, peer_id: str) -> bool:
+        """是否存在未终态验证探针（单飞缓存仍在 TTL 内且未发生墙钟跳变）。"""
+        now_ms = float(self.wall_clock()) * 1000.0
+        jump_counter = self._wall_jump_monitor.jump_counter
+        with self._io_lock:
+            probes = self._pending_probe_map()
+            return any(key[0] == peer_id and probe.jump_counter == jump_counter
+                       and now_ms < probe.expires_wall_ms
+                       for key, probe in probes.items())
+
+    def _last_verify(self, peer_id: str) -> tuple[str, str, bool]:
+        """当前端点最近一次检查的 (错误文案, 拒绝码, 是否可重试)。"""
+        check = self._connection_checks.get(peer_id)
+        if not check or check[0] != self._connection_endpoint(peer_id):
+            return '', '', False
+        reason = check[2] or ''
+        code = check[3] if len(check) > 3 else ''
+        retryable = (bool(check[4]) if len(check) > 4
+                     else bool(relay.REASON_RETRYABLE.get(code, False)))
+        return reason, code, retryable
+
     def connection_info(self, peer_id: str, node_id: str = '') -> dict:
         """每个实例只有一个可展示的连接结论；确认、在线、验证与设备数分开。"""
         beat = self._peers.get(peer_id)
@@ -395,10 +492,17 @@ class NodePairingMixin:
         local_confirmed = bool(actual_node and self.pairing.is_paired(actual_node)
                                and same_instance and self.trust.check(peer_id, beat.fingerprint)[0])
         clock_info = self.session_clock.info(peer_id)
+        verify_error, verify_code, verify_retryable = self._last_verify(peer_id)
+        verify_pending = self._verify_pending(peer_id)
+        verify_attempts = int(self._connection_failures.get(peer_id, 0))
         common = {
             'online': online,
             'localConfirmed': local_confirmed,
             'connectionDegraded': peer_id in self._connection_degraded_set(),
+            'verifyPending': verify_pending,
+            'verifyAttempts': verify_attempts,
+            'lastVerifyError': verify_error,
+            'verifyRetryable': verify_retryable,
             # 三级状态分开暴露：能看见（心跳在推进）/ 能执行（握手回执通）/
             # 时间已同步（钟差测出来了）。混成一个布尔，正是「界面说已连接、
             # 实际命令全废」的根源。
@@ -453,20 +557,26 @@ class NodePairingMixin:
             return result('connected', '连接已验证，通讯可用' + note + degraded_note,
                           '在主控端管理设备' if self.role == relay.ROLE_MASTER else '保持本机运行，设备操作在主控端完成',
                           'verified')
-        check = self._connection_checks.get(peer_id, ((), '', '', ''))
-        if check[0] == self._connection_endpoint(peer_id) and check[2]:
-            reason = check[2]
-            reject_code = check[3] if len(check) > 3 else ''
-            if reject_code in (relay.REASON_PAIRING_REVOKED, relay.REASON_IDENTITY_MISMATCH,
+        if verify_error:
+            if verify_code in (relay.REASON_PAIRING_REVOKED, relay.REASON_IDENTITY_MISMATCH,
                                relay.REASON_CONNECTION_SUPERSEDED,
                                relay.REASON_IDENTITY_CHANGED):
-                return result('waiting-peer-confirmation', reason,
+                return result('waiting-peer-confirmation', verify_error,
                               '在主控端重新确认连接；旧版从机需升级后才能自动接受', 'peer-not-confirmed')
-            if reject_code == relay.REASON_ROLE_CONFLICT:
-                return result('role-mismatch', reason,
+            if verify_code == relay.REASON_ROLE_CONFLICT:
+                return result('role-mismatch', verify_error,
                               '解除冲突的主控连接后重试', 'role-conflict')
-            return result('check-failed', reason,
+            if verify_retryable:
+                retry_note = f'（第 {verify_attempts} 次重试）' if verify_attempts > 0 else ''
+                reason = f'等待从机处理验证请求{retry_note}；最近错误：{verify_error}'
+                return result('checking', reason,
+                              '等待自动验证；若持续未接通，请检查对端状态和共享目录', 'verifying')
+            return result('check-failed', verify_error,
                           '检查对端状态和共享目录后等待自动重试', 'verification-failed')
+        if verify_pending:
+            retry_note = f'（第 {verify_attempts} 次重试）' if verify_attempts > 0 else ''
+            return result('checking', f'等待从机处理验证请求{retry_note}',
+                          '等待自动验证；若持续未接通，请检查对端状态和共享目录', 'verifying')
         return result('checking', '等待主控连接验证' if self.passive_slave else '主控已确认，正在验证连接',
                       '等待自动验证；若持续未接通，请检查对端状态和共享目录', 'verifying')
 
@@ -522,6 +632,7 @@ class NodePairingMixin:
             self._connection_degraded_set().discard(str(peer_id))
             self._connection_failures.pop(str(peer_id), None)
             self._connection_last_result.pop(str(peer_id), None)
+            self._clear_pending_probes(str(peer_id), node_id)
             # 解除连接后钟差要重测：新会话的两端实例、晶振基准都可能变了。
             self.session_clock.forget(str(peer_id))
             # 撤销即失效：复查节奏一起作废，重新确认后无需等旧成功节奏。
@@ -576,6 +687,7 @@ class NodePairingMixin:
             self._connection_failures.pop(resolved, None)
             self._connection_degraded_set().discard(resolved)
             self._connection_last_result.pop(resolved, None)
+        self._clear_pending_probes(resolved, node_id)
         if resolved:
             self.trust.confirm(
                 resolved,

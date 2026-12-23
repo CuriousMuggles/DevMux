@@ -284,6 +284,8 @@ class RelayNode(NodeHeartbeatMixin, NodeRequestsMixin, NodeRemoteMixin, NodePair
         self._connection_failures: dict[str, int] = {}
         self._connection_verify_locks: dict[str, threading.Lock] = {}
         self._connection_last_result: dict[str, tuple] = {}
+        # 未终态验证探针缓存：key=(peerId, endpoint, generation) -> PendingProbe。
+        self._pending_probes: dict[tuple, object] = {}
         self._clock_force_after: dict[str, float] = {}
         # 主动断开 / 解除配对的持久墓碑（本地文件，跨重启有效，双键 nodeId/peerId）。
         _pairing_file = pairing_path or self._default_pairing_path()

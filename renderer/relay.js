@@ -219,7 +219,7 @@ export function relayVisibleState(status) {
   const labels = {
     'local-confirmation': '待本机确认',
     'waiting-peer-confirmation': '等待对端确认',
-    checking: '正在验证',
+    checking: '正在验证（自动重试）',
     'check-failed': '验证失败',
     connected: '通讯已验证',
     disconnected: '已主动断开',
@@ -270,6 +270,8 @@ export function renderRelayPool(status) {
         + `${deployText} ｜ ${roleText}${stateLabel}`;
       const option = new Option(label, item.nodeId);
       option.title = `实例 ${item.nodeId}`;
+      const verifyDetail = relayVerifyDetail(item);
+      if (verifyDetail) option.title += `\n${verifyDetail}`;
       pairSelect.add(option);
     }
     if (!pairing.length) pairSelect.add(new Option('(共享目录中暂无可配对实例)', ''));
@@ -291,10 +293,16 @@ export function relayPairStateLabel(item) {
     : item.connectionState === 'disconnected' ? '已主动断开'
     : item.connectionState === 'check-failed' ? '验证失败'
     : item.connectionState === 'role-mismatch' ? '角色不匹配'
-    : item.connectionState === 'checking' ? '主控已确认 · 验证中'
+    : item.connectionState === 'checking' ? '正在验证（自动重试）'
     : !item.online ? '离线'
     : item.paired ? '本机已确认'
     : item.state === 'revoked' ? '已解除' : '待本机确认';
+}
+
+/** 连接验证中的补充详情：仅展示最近一次可观察错误，不改变状态标签。 */
+export function relayVerifyDetail(item) {
+  if (!item || item.connectionState !== 'checking') return '';
+  return item.lastVerifyError ? `最近错误：${item.lastVerifyError}` : '';
 }
 
 /** 配对列表：每行复选框（data-node-id）+ 断开连接/解除配对双动作。 */
@@ -326,6 +334,8 @@ export function renderRelayPairList(status, pairing) {
     label.className = 'relay-pair-item-label';
     label.textContent = `${item.online ? '🟢' : '🔴'} ${relayPeerLabel(item)} ｜ `
       + `${item.roleLabel || ''} ${relayPairStateLabel(item)}`;
+    const verifyDetail = relayVerifyDetail(item);
+    if (verifyDetail) label.title = verifyDetail;
     row.append(checkbox, label);
     if (master) {
       const actions = document.createElement('span');

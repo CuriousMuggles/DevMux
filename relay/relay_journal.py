@@ -649,6 +649,30 @@ class Runtime:
                 self.db.execute("UPDATE inbox SET state='done',result=?,published=0 WHERE id=?",
                                 (json.dumps(result.to_dict(), ensure_ascii=False), result.reqId))
 
+    def drop_pending(self, req_ids):
+        """本地取消仍处于 pending 的请求：单事务标记已完成且不发布回执。
+
+        用于从机侧折叠/丢弃过时控制请求。已执行或已有结果的记录保持不变，
+        游标不受影响；``published=1`` 阻止 ``flush_results`` 向共享目录回写。
+        """
+        ids = [str(req_id) for req_id in (req_ids or ()) if req_id]
+        if not ids:
+            return 0
+        updated = 0
+        with self.lock, self.db:
+            for req_id in ids:
+                result = relay_protocol.Result(
+                    reqId=req_id, status=relay_constants.STATUS_CANCELLED,
+                    error='已折叠或过时的控制请求，未执行',
+                    agentId=self.node_id,
+                )
+                cursor = self.db.execute(
+                    "UPDATE inbox SET state='done',result=?,published=1 "
+                    "WHERE id=? AND state='pending'",
+                    (json.dumps(result.to_dict(), ensure_ascii=False), req_id))
+                updated += cursor.rowcount
+        return updated
+
     def flush_results(self, target):
         with self.lock:
             rows = self.db.execute("SELECT id,route,result FROM inbox WHERE target=? AND state='done' AND published=0",
@@ -825,6 +849,26 @@ class JournalQueue(relay_protocol.RelayQueue):
         except OSError:
             pass
         return 'journal:' + result.reqId
+
+    def write_results(self, results):
+        """批量提交本机同步产生的终态结果：一次 finish_many + 一次 flush_results。"""
+        results = [result for result in (results or ()) if result is not None]
+        if not results:
+            return
+        journal_results, other_results = [], []
+        for result in results:
+            with self.runtime.lock:
+                row = self.runtime.db.execute('SELECT 1 FROM inbox WHERE id=?', (result.reqId,)).fetchone()
+            (journal_results if row else other_results).append(result)
+        if journal_results:
+            self.runtime.finish_many(journal_results)
+            # 本机结果已持久提交，网络发布失败不覆盖原执行结果；轮询会重试发布。
+            try:
+                self.runtime.flush_results(self.peer_id)
+            except OSError:
+                pass
+        for result in other_results:
+            super().write_result(result)
 
     def read_result(self, req_id):
         return self.runtime.read_reply(self, req_id) if self.sending else super().read_result(req_id)

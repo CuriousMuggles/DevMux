@@ -71,6 +71,7 @@ TESTS = [
     ('Server (HTTP+WS)','tests.test_server'),
     ('DB Flash Simulation', 'tests.test_db_flash'),
     ('DB Flash p300-udp', 'tests.test_db_flash_p300'),
+    ('DB Flash p400 A/B', 'tests.test_db_flash_p400_ab'),
     ('DB Flash Real Process', 'tests.test_db_flash_real'),
     ('DB Remote Picker UI', 'tests.test_db_remote_picker_ui'),
     ('DB Flash Remote', 'tests.test_db_flash_remote'),

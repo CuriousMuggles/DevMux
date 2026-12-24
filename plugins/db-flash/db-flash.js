@@ -279,7 +279,7 @@
         ? '识别平台：' + this.model.platformLabel + (this.model.platformDetected ? '（自动识别）' : '（手动指定）')
         : '识别平台：—';
       this.el('platform').title = this.model.platformReason || '';
-      const dataAction = {erase: '擦除', format: '格式化', flash: '烧写'}[this.model.options.dataMode] || '处理';
+      const dataAction = {erase: '擦除', format: '格式化', flash: '烧写', make: '生成镜像并烧写'}[this.model.options.dataMode] || '处理';
       this.el('banner').textContent = this.model.simulation
         ? '测试宿主注入假执行器，不操作真实设备。'
         : `点击开始后实际写入所选分区；ALL 默认${dataAction}用户数据。请先核对文件和操作选项。`;
@@ -356,8 +356,10 @@
         const dataInactive = item.id === 'data' && dataMode !== 'flash' && !(this.model?.platform === 'p400' && dataMode === 'format');
         description.textContent = IMAGE_HELP[item.id] || item.label || '';
         if (dataInactive) {
-          description.textContent += dataMode === 'format'
-            ? ' 当前为格式化模式，不使用此文件。' : ' 当前为擦除模式，不烧写此文件。';
+          description.textContent += dataMode === 'make'
+            ? ' 当前按 flashall.bat 生成 ext4 镜像并烧写，不使用此文件。'
+            : dataMode === 'format'
+              ? ' 当前为格式化模式，不使用此文件。' : ' 当前为擦除模式，不烧写此文件。';
         }
         descriptionCell.appendChild(description);
         const fileCell = document.createElement('td');
@@ -383,7 +385,8 @@
         select.title = effective || '请选择文件';
         const note = document.createElement('small');
         note.textContent = !this.model ? '确认目录后加载默认文件'
-          : dataInactive ? (dataMode === 'format' ? '本项执行格式化，不使用镜像' : '本项执行擦除，不使用镜像')
+          : dataInactive ? (dataMode === 'make' ? '本项按脚本生成镜像并烧写，不使用所选文件'
+            : dataMode === 'format' ? '本项执行格式化，不使用镜像' : '本项执行擦除，不使用镜像')
           : item.conflict && !this.overrides[item.id] ? '多个文件匹配，请手动选择'
           : effective === item.defaultFile.path ? '默认文件' : '所选文件 · 不复制到 DB';
         if (!dataInactive && item.conflict && !this.overrides[item.id]) note.className = 'error';
@@ -416,11 +419,13 @@
       const mode = this.el('data-mode').value;
       this.el('data-mode-help').textContent = !dataChecked
         ? '上方未勾选用户数据，本次保留用户数据分区，不执行擦除、格式化或镜像烧写。'
-        : mode === 'format'
-          ? (this.model?.platform === 'p400' ? '将先烧写所选 userdata 镜像，再格式化用户数据分区。' : '将格式化用户数据分区（对应 flash_cfg.ini 的 format data），不使用 userdata.img。')
-          : mode === 'erase'
-            ? '将擦除用户数据分区，不使用 userdata.img。' + (this.model?.platform === 'legacy' ? '原脚本 ALL 默认执行此操作。' : '')
-            : '将所选 userdata 镜像写入用户数据分区，用于初始化或替换该分区内容。';
+        : mode === 'make'
+          ? '将读取 data 分区大小，用 mke2fs 生成 ext4 镜像并烧写 data 分区（对应 flashall.bat 的 make_img），不使用 userdata.img。'
+          : mode === 'format'
+            ? (this.model?.platform === 'p400' ? '将先烧写所选 userdata 镜像，再格式化用户数据分区。' : '将格式化用户数据分区（对应 flash_cfg.ini 的 format data），不使用 userdata.img。')
+            : mode === 'erase'
+              ? '将擦除用户数据分区，不使用 userdata.img。' + (this.model?.platform === 'legacy' ? '原脚本 ALL 默认执行此操作。' : '')
+              : '将所选 userdata 镜像写入用户数据分区，用于初始化或替换该分区内容。';
       this.el('all').checked = count === items.length;
       this.el('all').indeterminate = count > 0 && count < items.length;
       this.updateControls();

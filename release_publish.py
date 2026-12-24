@@ -8,6 +8,10 @@ Gitee 是 OTA 的回退源：GitHub 在国内常常下不动附件，客户端�
 回退到 Gitee。Gitee 发行版的上传走 API v5，需要 ``GITEE_TOKEN``（账号设置里的私人令牌，
 勾选 projects 权限）；未设置时只推送代码并明确提示 Gitee 资产未更新。
 
+整包发布与仅插件发布共用本脚本：整包发布的 BUILD-INFO 由 ``v<主程序版本>`` tag 驱动；
+仅插件发布由 ``v<主程序版本>-plugin.<n>`` tag 驱动，资产只有 ``latest.json``、
+``BUILD-INFO.json``、``SHA256SUMS.txt`` 与官方 ``.dmp``，不重建也不上传主程序 ZIP。
+
 用法：
   python release_publish.py                 # 取 dist/releases 下最新的正式目录
   python release_publish.py --dir <目录>    # 指定交付目录
@@ -16,6 +20,7 @@ Gitee 是 OTA 的回退源：GitHub 在国内常常下不动附件，客户端�
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -80,10 +85,30 @@ def release_notes(version):
     return body.strip() + '\n'
 
 
-def asset_paths(directory, version, plugins):
-    names = [f'DevMux-{version}-windows.zip', f'DevMux-{version}-source.zip',
-             'latest.json', 'BUILD-INFO.json', 'build.log', 'build-environment.txt',
-             'SHA256SUMS.txt']
+def plugin_release_notes(tag, version, plugins):
+    lines = [f'仅插件更新（{tag}），主程序版本保持 DevMux {version} 不变，不触发主程序升级。', '']
+    for identifier, entry in sorted(plugins.items()):
+        current = entry.get('version') if isinstance(entry, dict) else None
+        if current:
+            lines.append(f'- {identifier} {current}')
+    return '\n'.join(lines) + '\n'
+
+
+def release_title(tag, version, kind):
+    return 'DevMux ' + (tag.lstrip('v') if kind == 'plugins' else version)
+
+
+def release_body(tag, version, kind, plugins):
+    return plugin_release_notes(tag, version, plugins) if kind == 'plugins' else release_notes(version)
+
+
+def asset_paths(directory, version, plugins, kind='app'):
+    if kind == 'plugins':
+        names = ['latest.json', 'BUILD-INFO.json', 'SHA256SUMS.txt']
+    else:
+        names = [f'DevMux-{version}-windows.zip', f'DevMux-{version}-source.zip',
+                 'latest.json', 'BUILD-INFO.json', 'build.log', 'build-environment.txt',
+                 'SHA256SUMS.txt']
     paths = [directory / name for name in names]
     paths += [directory / 'delivery' / 'plugin' / entry['file'] for entry in plugins.values()]
     return paths
@@ -99,20 +124,27 @@ def verify(directory):
     head = git('rev-parse', 'HEAD', capture=True)
     if info.get('commit') != head:
         raise RuntimeError(f"交付目录提交 {info.get('commit')} 与当前 HEAD {head} 不一致")
-    tag = 'v' + version
+    kind = info.get('kind') or 'app'
+    tag = str(info.get('tag') or 'v' + version)
+    if kind == 'plugins':
+        if not re.fullmatch(r'v' + re.escape(version) + r'-plugin\.\d+', tag):
+            raise RuntimeError(f'仅插件发布的 tag 应为 v{version}-plugin.<n>，实际为 {tag}')
+    elif kind != 'app' or tag != 'v' + version:
+        raise RuntimeError(f'无法识别的发布类型或 tag：kind={kind} tag={tag}')
     if git('rev-parse', tag + '^{commit}', capture=True) != head:
         raise RuntimeError(f'{tag} 未指向当前 HEAD {head}')
     manifest = json.loads((directory / 'latest.json').read_text(encoding='utf-8'))
-    if manifest.get('version') != version or manifest.get('status') != 'release':
-        raise RuntimeError('latest.json 与 BUILD-INFO 的版本/状态不一致')
-    paths = asset_paths(directory, version, manifest.get('plugins') or {})
+    if manifest.get('version') != version or manifest.get('status') != 'release' \
+            or manifest.get('tag') != tag:
+        raise RuntimeError('latest.json 与 BUILD-INFO 的版本/标签/状态不一致')
+    paths = asset_paths(directory, version, manifest.get('plugins') or {}, kind)
     missing = [path.name for path in paths if not path.is_file()]
     if missing:
         raise RuntimeError('交付目录缺少资产: ' + ', '.join(missing))
-    return version, tag, paths
+    return version, tag, paths, kind
 
 
-def upload(tag, version, paths):
+def upload(tag, version, paths, kind='app', plugins=None):
     if subprocess.run(['gh', 'release', 'view', tag], cwd=ROOT,
                       capture_output=True).returncode == 0:
         print(f'Release {tag} 已存在，补齐资产')
@@ -120,9 +152,9 @@ def upload(tag, version, paths):
         return
     with tempfile.TemporaryDirectory() as temp:
         notes = Path(temp) / 'notes.md'
-        notes.write_text(release_notes(version), encoding='utf-8')
+        notes.write_text(release_body(tag, version, kind, plugins or {}), encoding='utf-8')
         gh('release', 'create', tag, *[str(path) for path in paths],
-           '--title', 'DevMux ' + version, '--notes-file', str(notes))
+           '--title', release_title(tag, version, kind), '--notes-file', str(notes))
 
 
 def verify_uploaded(tag, paths):
@@ -181,7 +213,7 @@ def gitee_upload(release_id, token, path):
         response.read()
 
 
-def publish_gitee(tag, version, paths):
+def publish_gitee(tag, version, paths, kind='app', plugins=None):
     """创建/补齐 Gitee 发行版；没有令牌时明确提示，不假装已发布。"""
     token = os.environ.get(GITEE_TOKEN_ENV, '').strip()
     if not token:
@@ -197,7 +229,8 @@ def publish_gitee(tag, version, paths):
     # Gitee 对不存在的发行版返回 200 + null，不能当成已存在。
     if not release:
         release = gitee_api('POST', '/releases', token=token, timeout=120, payload={
-            'tag_name': tag, 'name': 'DevMux ' + version, 'body': release_notes(version),
+            'tag_name': tag, 'name': release_title(tag, version, kind),
+            'body': release_body(tag, version, kind, plugins or {}),
             'target_commitish': 'master', 'prerelease': False})
     release_id = release.get('id')
     if not release_id:
@@ -223,9 +256,10 @@ def main():
     options = parser.parse_args()
 
     directory = Path(options.dir) if options.dir else latest_release_dir()
-    version, tag, paths = verify(directory)
+    version, tag, paths, kind = verify(directory)
+    plugins = json.loads((directory / 'latest.json').read_text(encoding='utf-8')).get('plugins') or {}
     print(f'交付目录: {directory}')
-    print(f'版本: {version}  tag: {tag}  资产 {len(paths)} 个')
+    print(f'类型: {"仅插件发布" if kind == "plugins" else "整包发布"}  版本: {version}  tag: {tag}  资产 {len(paths)} 个')
     for path in paths:
         print('  - ' + path.name)
     if options.dry_run:
@@ -236,9 +270,9 @@ def main():
         print(f'推送 {remote}: master {tag}')
         git('push', remote, 'master', tag)
     print('创建/补齐 Release 并上传资产')
-    upload(tag, version, paths)
+    upload(tag, version, paths, kind, plugins)
     verify_uploaded(tag, paths)
-    publish_gitee(tag, version, paths)
+    publish_gitee(tag, version, paths, kind, plugins)
     print('Release:', f'https://github.com/{REPOSITORY}/releases/tag/{tag}')
     return 0
 

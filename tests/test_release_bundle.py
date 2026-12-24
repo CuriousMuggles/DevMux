@@ -97,6 +97,86 @@ class ReleaseBundleTests(unittest.TestCase):
             finally:
                 release_bundle.ROOT, release_bundle.DOCUMENTS = originals
 
+    def test_resolve_release_tag_prefers_full_then_latest_plugin_sequence(self):
+        self.assertEqual(release_bundle.resolve_release_tag(['v3.3.5']), ('v3.3.5', 'app'))
+        self.assertEqual(release_bundle.resolve_release_tag(['v3.3.5-plugin.1', 'v3.3.5']), ('v3.3.5', 'app'))
+        self.assertEqual(release_bundle.resolve_release_tag(['v3.3.5-plugin.1', 'v3.3.5-plugin.2']),
+                         ('v3.3.5-plugin.2', 'plugins'))
+        self.assertEqual(release_bundle.resolve_release_tag(['v3.3.4-plugin.9', 'v3.4.0', 'v3.3.5-plugin.x']),
+                         ('', ''))
+
+    def test_plugin_only_build_keeps_app_asset_and_manifest_version(self):
+        version = release_bundle.APP_VERSION
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            previous = root / 'dist' / 'releases' / (version + '-fixture')
+            previous.mkdir(parents=True)
+            archive = previous / f'DevMux-{version}-windows.zip'
+            archive.write_bytes(b'fixture zip')
+            (previous / 'latest.json').write_text(json.dumps({
+                'schema': 1, 'status': 'release', 'version': version, 'tag': 'v' + version,
+                'assets': {'windows': {'name': archive.name, 'size': archive.stat().st_size,
+                                       'sha256': hashlib.sha256(b'fixture zip').hexdigest(),
+                                       'urls': ['https://example.invalid/old']}}}), encoding='utf-8')
+            tag = f'v{version}-plugin.1'
+            output = root / 'dist' / 'releases' / 'plugin-fixture'
+            original_root = release_bundle.ROOT
+            release_bundle.ROOT = root
+            try:
+                release_bundle.build_plugins_only(output, tag, 'a' * 40, 'stamp')
+            finally:
+                release_bundle.ROOT = original_root
+            info = json.loads((output / 'BUILD-INFO.json').read_text(encoding='utf-8'))
+            self.assertEqual((info['kind'], info['status'], info['version'], info['tag']),
+                             ('plugins', 'release', version, tag))
+            manifest = json.loads((output / 'latest.json').read_text(encoding='utf-8'))
+            self.assertEqual((manifest['version'], manifest['tag'], manifest['status']),
+                             (version, tag, 'release'))
+            for entry in manifest['plugins'].values():
+                self.assertTrue(all(tag in url for url in entry['urls']))
+            windows = manifest['assets']['windows']
+            self.assertEqual((windows['name'], windows['size'], windows['sha256']),
+                             (archive.name, archive.stat().st_size,
+                              hashlib.sha256(b'fixture zip').hexdigest()))
+            self.assertTrue(all(f'/download/v{version}/' in url for url in windows['urls']))
+            self.assertFalse(any(path.suffix in ('.exe', '.zip') for path in output.rglob('*')))
+            listed = set((output / 'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines())
+            actual = {p.relative_to(output).as_posix() for p in output.rglob('*') if p.is_file()}
+            self.assertEqual({line.split('  ', 1)[1] for line in listed}, actual - {'SHA256SUMS.txt'})
+
+    def test_plugin_only_publish_verifies_tag_manifest_and_assets(self):
+        import release_publish
+        version = release_bundle.APP_VERSION
+        tag = f'v{version}-plugin.1'
+        head = 'b' * 40
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / 'delivery' / 'plugin').mkdir(parents=True)
+            (directory / 'delivery' / 'plugin' / 'db-flash-9.9.9.dmp').write_bytes(b'dmp')
+            (directory / 'BUILD-INFO.json').write_text(json.dumps({
+                'kind': 'plugins', 'status': 'release', 'dirty': False, 'commit': head,
+                'version': version, 'tag': tag}), encoding='utf-8')
+            manifest = {'version': version, 'tag': tag, 'status': 'release',
+                        'plugins': {'db-flash': {'file': 'db-flash-9.9.9.dmp', 'version': '9.9.9'}}}
+            (directory / 'latest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            (directory / 'SHA256SUMS.txt').write_text('', encoding='utf-8')
+            original_git = release_publish.git
+            release_publish.git = lambda *args, capture=False: head
+            try:
+                result = release_publish.verify(directory)
+                self.assertEqual(result, (version, tag, [
+                    directory / 'latest.json', directory / 'BUILD-INFO.json',
+                    directory / 'SHA256SUMS.txt', directory / 'delivery' / 'plugin' / 'db-flash-9.9.9.dmp'], 'plugins'))
+                manifest['tag'] = 'v' + version
+                (directory / 'latest.json').write_text(json.dumps(manifest), encoding='utf-8')
+                with self.assertRaises(RuntimeError):
+                    release_publish.verify(directory)
+            finally:
+                release_publish.git = original_git
+        notes = release_publish.release_body(tag, version, 'plugins', manifest['plugins'])
+        self.assertIn('主程序版本保持 DevMux ' + version + ' 不变', notes)
+        self.assertIn('db-flash 9.9.9', notes)
+
     def test_sync_runtime_docs_skips_when_runtime_dir_missing(self):
         originals = release_bundle.ROOT
         with tempfile.TemporaryDirectory() as temp:

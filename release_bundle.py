@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -157,6 +158,61 @@ def download_urls(tag, filename):
     return urls
 
 
+def release_tagname(version=None):
+    return 'v' + (version or APP_VERSION)
+
+
+def plugin_tag_pattern(version=None):
+    return re.compile(r'^v' + re.escape(version or APP_VERSION) + r'-plugin\.(\d+)$')
+
+
+def resolve_release_tag(tags):
+    """选出当前提交可用于正式发布的 tag 与发布类型。
+
+    ``v<APP_VERSION>`` 表示整包发布；主程序版本不变、只升级官方插件时使用
+    ``v<APP_VERSION>-plugin.<序号>``。两者都指向同一提交时优先整包发布。
+    """
+    names = set(tags)
+    full = release_tagname()
+    if full in names:
+        return full, 'app'
+    pattern = plugin_tag_pattern()
+    candidates = [(int(match.group(1)), name) for name in names if (match := pattern.match(name))]
+    if candidates:
+        return max(candidates)[1], 'plugins'
+    return '', ''
+
+
+def app_release_asset(version=None):
+    """仅插件发布不重建 EXE：沿用本主程序版本整包发布记录里的 Windows 包信息。
+
+    下载地址继续锚定整包 tag，老客户端读到新清单时仍能升级主程序。
+    """
+    version = version or APP_VERSION
+    base = ROOT / 'dist' / 'releases'
+    directories = sorted((path for path in base.iterdir() if path.is_dir()), reverse=True) if base.is_dir() else []
+    for directory in directories:
+        try:
+            manifest = json.loads((directory / 'latest.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if manifest.get('status') != 'release' or manifest.get('version') != version:
+            continue
+        if manifest.get('tag') != release_tagname(version):
+            continue
+        windows = (manifest.get('assets') or {}).get('windows')
+        if not isinstance(windows, dict):
+            continue
+        name = windows.get('name')
+        archive = directory / str(name or '')
+        if not name or not archive.is_file():
+            continue
+        if not windows.get('sha256') or windows.get('size') != archive.stat().st_size:
+            continue
+        return {'name': name, 'size': windows['size'], 'sha256': windows['sha256']}
+    raise RuntimeError(f'未找到 DevMux {version} 的整包发布记录（v{version} 的 latest.json 与 Windows ZIP），无法生成仅插件发布清单')
+
+
 def build_manifest(info, plugin_directory, asset=None):
     """客户端唯一要解析的清单；插件段让官方插件能脱离主程序单独升级。"""
     tag = info['tag']
@@ -190,9 +246,31 @@ def stage_delivery(output, binary, info):
         digest(path) + '  ' + path.relative_to(output).as_posix() + '\n' for path in files), encoding='utf-8')
 
 
+def build_plugins_only(output, tag, commit, stamp):
+    """仅插件发布的交付目录：不重建 EXE，只出官方插件包与更新后的清单。"""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    asset = app_release_asset()
+    stage = output / 'delivery'
+    stage.mkdir()
+    build_official_plugins(stage)
+    info = dict(kind='plugins', version=APP_VERSION, tag=tag, commit=commit, dirty=False,
+                status='release', builtAt=stamp, assetTag=release_tagname(),
+                provenance='Plugin-only release: main program binary unchanged; only official plugin packages are rebuilt')
+    write_json(output / 'BUILD-INFO.json', info)
+    manifest = build_manifest(info, stage / 'plugin')
+    manifest['assets'] = {'windows': {**asset, 'urls': download_urls(release_tagname(), asset['name'])}}
+    write_json(output / 'latest.json', manifest)
+    files = sorted(path for path in output.rglob('*') if path.is_file() and path.name != 'SHA256SUMS.txt')
+    (output / 'SHA256SUMS.txt').write_text(''.join(
+        digest(path) + '  ' + path.relative_to(output).as_posix() + '\n' for path in files), encoding='utf-8')
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--release', action='store_true', help='require clean source at the version tag')
+    parser.add_argument('--release', action='store_true',
+                        help='require clean source at the version tag or a plugin-only release tag')
     options = parser.parse_args()
     problems = doc_links.check_delivery(list(DOCUMENTS), ROOT)
     if problems:
@@ -200,14 +278,18 @@ def main():
             '%s -> %s' % (path.name if path.is_absolute() else path, target) for path, target in problems))
     commit = git('rev-parse', 'HEAD')
     dirty = bool(git('status', '--porcelain', '--untracked-files=all'))
-    tag = 'v' + APP_VERSION
+    tag, kind = release_tagname(), 'app'
     if options.release:
         if dirty:
             raise RuntimeError('Formal release requires a clean committed worktree')
-        if git('rev-parse', tag + '^{commit}') != commit:
-            raise RuntimeError('Version tag does not match HEAD')
+        tag, kind = resolve_release_tag(git('tag', '--points-at', commit).splitlines())
+        if not tag:
+            raise RuntimeError(f'HEAD 需指向 v{APP_VERSION}（整包发布）或 v{APP_VERSION}-plugin.<n>（仅插件发布）')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-    output = ROOT / 'dist' / 'releases' / (APP_VERSION + '-' + stamp)
+    output = ROOT / 'dist' / 'releases' / (tag.lstrip('v') + '-' + stamp)
+    if kind == 'plugins':
+        print(build_plugins_only(output, tag, commit, stamp))
+        return
     output.mkdir(parents=True, exist_ok=False)
     before = source_hashes()
     environment = '\n'.join(sorted({dist.metadata['Name'] + '==' + dist.version

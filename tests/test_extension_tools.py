@@ -9,10 +9,12 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from plugin_sources import plugin_dir
+sys.path.insert(0, str(plugin_dir('usb-relay')))
 import relay
 from extension_tools import ExtensionTools, remote_call
 from usb_relay import USBRelayService
-from tests.test_usb_relay import tool_files
+from tests.plugin_test_support import tool_files
 from tests.test_relay_app import _Harness, _patch, _fake_list_devices, _fake_execute, _wait_until
 
 

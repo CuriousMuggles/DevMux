@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from plugin_sources import plugin_dir
+sys.path.insert(0, str(plugin_dir('usb-relay')))
 import crash_diagnostics as diagnostics
 from usb_relay import USBRelayService
 from pty_host import IsolatedPtyProcess
@@ -55,8 +57,9 @@ def run():
                 assert result.returncode == 0 and b'result' in result.stdout
                 assert any('子进程启动 PID' in line for line in logs)
                 assert any('diagnostic-marker' in line for line in logs)
-                state = json.loads((root/'phases.json').read_text(encoding='utf-8'))
-                assert any(value['stage']=='usb-child-returned' for value in state.values())
+                # 插件不再直接依赖主仓 crash_diagnostics，子进程阶段事件写入插件自身日志。
+                assert any('usb-child-running' in line for line in logs)
+                assert any('usb-child-returned' in line for line in logs)
                 try:
                     service._run_child([sys.executable, '-B', '-c', 'import time;time.sleep(20)'], timeout=.1,
                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -64,6 +67,7 @@ def run():
                 except subprocess.TimeoutExpired:
                     pass
                 assert any('子进程超时 PID' in line for line in logs)
+                assert any('usb-child-timeout' in line for line in logs)
             with patch.dict(os.environ, {'ADB_DIAG_DIR': str(root)}):
                 p = IsolatedPtyProcess.spawn([sys.executable, '-B', '-c', "import time;print('ready',flush=True);time.sleep(20)"])
                 try:

@@ -75,12 +75,14 @@ DEFERRED_BASELINE = {
     'agent_api': {'agent_extensions', 'relay_transfer'},
     'agent_client': {'relay_app'},
     'crash_diagnostics': {'adb_worker'},
-    'db_download_host': {'pty_host'},
     'desktop_terminals': {'remote_plugins', 'extension_tools', 'plugin_devices'},
     'extension_tools': {'serial_stream'},
+    # 单仓锁文件与解析器互相延迟导入，避免插件源解析、manifest 校验与拉取之间形成导入环。
+    'plugin_fetch': {'workspace_baseline'},
     'plugin_manager': {'remote_plugins'},
-    'plugin_pack': {'relay_probe_build'},
+    'plugin_sources': {'plugin_catalog', 'plugin_fetch'},
     'pty_host': {'crash_diagnostics'},
+    'workspace_baseline': {'plugin_fetch'},
     # relay_protocol 里的延迟导入是为了避免冷启动加载 zipfile，不是绕环。
     'relay_protocol': {'relay_archive'},
     # B7 把 RelayController 拆成四个 mixin，这几条延迟导入随方法搬到了真正

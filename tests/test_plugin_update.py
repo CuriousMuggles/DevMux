@@ -14,6 +14,7 @@ from plugin_manager import PluginManager
 from plugin_pack import pack
 from plugin_store import PluginStore
 from plugin_update import PluginUpdater, seed_official_plugins
+from plugin_sources import plugin_dir
 import versions
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,7 @@ def make_package(directory, identifier, version, base='example'):
     source = Path(directory) / f'src-{identifier}-{version}'
     if source.exists():
         shutil.rmtree(source)
-    shutil.copytree(ROOT / 'plugins' / base, source)
+    shutil.copytree(ROOT / 'plugins' / base if base == 'example' else plugin_dir(base), source)
     manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
     manifest.update(id=identifier, name='测试插件 ' + identifier, version=version)
     manifest.pop('minAppVersion', None)

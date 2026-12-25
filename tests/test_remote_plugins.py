@@ -7,6 +7,7 @@ from unittest.mock import patch
 from extension_tools import ExtensionTools
 from plugin_manager import PluginManager
 from plugin_pack import pack
+from plugin_sources import plugin_dir
 from remote_plugins import invoke
 
 class RemotePluginTests(unittest.TestCase):
@@ -61,7 +62,7 @@ class RemotePluginTests(unittest.TestCase):
         for action in ('list','begin','uninstall'):
             with self.assertRaises(PermissionError):self.registry.call('__plugin_catalog__',action,{},remote=True,authorize=lambda:'')
     def test_combined_switch_enables_and_revokes_even_when_stopped(self):
-        package=pack(Path(__file__).resolve().parents[1]/'plugins/usb-relay',self.root/'relay.dmp')
+        package=pack(plugin_dir('usb-relay'),self.root/'relay.dmp')
         self.manager.dispatch('install',{'package':base64.b64encode(package.read_bytes()).decode()})
         self.manager.dispatch('allow-remote',{'id':'usb-relay','allowed':True})
         self.assertTrue(self.registry.call('relay','capabilities',remote=True)['data']['allowed'])
@@ -71,7 +72,7 @@ class RemotePluginTests(unittest.TestCase):
         self.assertFalse(self.registry.call('relay','capabilities',remote=True)['data']['allowed'])
     def test_frontend_cache_never_installs_backend_and_rechecks_permission(self):
         from remote_plugins import frontend
-        package=pack(Path(__file__).resolve().parents[1]/'plugins/usb-relay',self.root/'relay.dmp')
+        package=pack(plugin_dir('usb-relay'),self.root/'relay.dmp')
         self.manager.dispatch('install',{'package':base64.b64encode(package.read_bytes()).decode()})
         self.manager.dispatch('allow-remote',{'id':'usb-relay','allowed':True})
         local=PluginManager(self.root/'host');self.addCleanup(local.close)
@@ -164,7 +165,7 @@ class RemotePluginTests(unittest.TestCase):
                 self.assertEqual(result['id'],'example')
                 self.assertEqual((self.manager.store.root/'example/payload.bin').read_bytes(),payload)
                 self.assertFalse(invoke(harness.master,node,'list',{})['plugins'][0]['enabled'])
-                relay=pack(Path(__file__).resolve().parents[1]/'plugins/usb-relay',self.root/'real-relay.dmp')
+                relay=pack(plugin_dir('usb-relay'),self.root/'real-relay.dmp')
                 invoke(harness.master,node,'install',{'package':base64.b64encode(relay.read_bytes()).decode()})
                 self.manager.dispatch('allow-remote',{'id':'usb-relay','allowed':True})
                 from remote_plugins import frontend

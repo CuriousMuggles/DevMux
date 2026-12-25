@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from plugin_sources import plugin_dir
 import agent_client
 from tests.test_ui_e2e import _free_port
 from PyInstaller.archive.readers import CArchiveReader
@@ -21,7 +22,7 @@ def run(binary):
     keys = {key.replace('\\', '/'): key for key in archive.toc}
     for name in ('relay/RelayProbe.exe', 'relay/usb_relay_device.dll', 'renderer/usb-relay.js'):
         assert name in keys, name
-    assert archive.extract(keys['relay/usb_relay_device.dll']) == (ROOT/'vendor/usb-relay/bin/usb_relay_device.dll').read_bytes()
+    assert archive.extract(keys['relay/usb_relay_device.dll']) == (plugin_dir('usb-relay')/'vendor/usb_relay_device.dll').read_bytes()
     js = archive.extract(keys['renderer/usb-relay.js'])
     assert js == (ROOT/'renderer/usb-relay.js').read_bytes() and b'usb-relay-path' not in js
     with tempfile.TemporaryDirectory(prefix='usbrelay-frozen-', ignore_cleanup_errors=True) as temp:

@@ -33,7 +33,7 @@ TOKENS_PATH = ROOT / 'renderer' / 'tokens.json'
 LEGACY_PATH = ROOT / 'renderer' / 'tokens.legacy.json'
 STYLE_PATH = ROOT / 'renderer' / 'style.css'
 UI_PATH = ROOT / 'plugin_sdk' / 'ui.css'
-CSS_GLOBS = ('renderer/*.css', 'plugin_sdk/*.css', 'plugins/*/*.css')
+CSS_GLOBS = ('renderer/*.css', 'plugin_sdk/*.css')
 
 BEGIN = '/* >>> DM TOKENS BEGIN - 由 tools/frontend_tokens.py 从 renderer/tokens.json 生成，勿手改 <<< */'
 END = '/* >>> DM TOKENS END <<< */'
@@ -168,6 +168,11 @@ def css_files():
     result = []
     for pattern in CSS_GLOBS:
         result += sorted(ROOT.glob(pattern))
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from plugin_sources import all_plugin_dirs
+    for directory in all_plugin_dirs().values():
+        result += sorted(directory.glob('*.css'))
     return result
 
 

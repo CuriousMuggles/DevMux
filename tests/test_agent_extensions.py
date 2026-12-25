@@ -14,6 +14,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from plugin_sources import plugin_dir
+sys.path.insert(0, str(plugin_dir('db-flash')))
+sys.path.insert(0, str(plugin_dir('usb-relay')))
 import websockets
 import agent_api
 import agent_client
@@ -23,8 +26,7 @@ from db_flash import DBFlashService, SimulationExecutor
 from db_flash_extension import DBFlashExtension
 from extension_tools import ExtensionTools, RemoteToolError
 from usb_relay import USBRelayService
-from tests.test_db_flash_remote import fixture
-from tests.test_usb_relay import tool_files
+from tests.plugin_test_support import db_flash_fixture as fixture, tool_files
 from tests.test_relay_app import _Harness, _patch, _fake_list_devices, _fake_execute, _wait_until
 
 
@@ -153,7 +155,7 @@ class ExtensionsTests(unittest.IsolatedAsyncioTestCase):
         def names(response):return {item['tool'] for item in response['data']['tools']}
         self.assertNotIn('mijia',names(await agent_client.call('extensions_list',{})))
         with closing(PluginManager(self.root/'mijia-plugins',self.local)) as plugins:
-            package=pack(ROOT/'plugins/mijia',self.root/'mijia.dmp')
+            package=pack(plugin_dir('mijia'),self.root/'mijia.dmp')
             plugins.dispatch('install',{'package':base64.b64encode(package.read_bytes()).decode()})
             self.assertNotIn('mijia',names(await agent_client.call('extensions_list',{})))
             plugins.dispatch('enable',{'id':'mijia'})
@@ -181,7 +183,7 @@ class ExtensionsTests(unittest.IsolatedAsyncioTestCase):
         from contextlib import closing
         from plugin_manager import PluginManager
         from plugin_pack import pack
-        source=self.root/'mijia-source';shutil.copytree(ROOT/'plugins/mijia',source)
+        source=self.root/'mijia-source';shutil.copytree(plugin_dir('mijia'),source)
         with (source/'main.py').open('a',encoding='utf-8') as stream:
             stream.write("\nclass FakeCloud:\n    available=True\n    value=False\n    def get_devices_list(self): return [{'did':'fixture','name':'Fixture','isOnline':True,'model':'test'}]\n    def get_devices_prop(self, query):\n        result={'did':'fixture','siid':2,'piid':1,'code':0,'value':self.value}\n        return [result] if isinstance(query,list) else result\n    def set_devices_prop(self, query):\n        self.value=query['value'];return {'code':0}\noriginal_factory=create_plugin\ndef create_plugin(root):\n    plugin=original_factory(root)\n    fake=FakeCloud()\n    plugin.service._api=lambda:fake\n    plugin.service._switch_spec=lambda api,item:{'siid':2,'piid':1}\n    return plugin\n")
         with closing(PluginManager(self.root/'mock-plugins',self.local)) as plugins:
@@ -219,7 +221,7 @@ class ExtensionsTests(unittest.IsolatedAsyncioTestCase):
             self.harness.slave.node.extension_tools=registry
             try:
                 for identifier in ('usb-relay','mijia'):
-                    archive=pack(ROOT/'plugins'/identifier,self.root/(identifier+'.dmp'))
+                    archive=pack(plugin_dir(identifier),self.root/(identifier+'.dmp'))
                     plugins.dispatch('install',{'package':base64.b64encode(archive.read_bytes()).decode()})
                 listed=await agent_client.call('extensions_list',{'target':self.target})
                 self.assertTrue(listed['success'],listed)

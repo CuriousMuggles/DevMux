@@ -9,6 +9,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from tests import test_ui_e2e as base
+from plugin_sources import plugin_dir
 from windows_executor import WindowsService
 from relay import relay_adb
 from tests.test_relay_app import _Harness
@@ -205,7 +206,7 @@ def run():
             try:
                 for identifier, action in [('usb-relay','config'),('db-flash','config'),('mijia','status')]:
                     assert not any(p['id']==identifier for p in manager.plugins.store.list()), '测试必须使用隔离插件目录'
-                    package=pack(ROOT/'plugins'/identifier,Path(temp)/(identifier+'.dmp'))
+                    package=pack(plugin_dir(identifier),Path(temp)/(identifier+'.dmp'))
                     payload=base64.b64encode(package.read_bytes()).decode()
                     expression="""(async()=>{
                       const id=IDENTIFIER;

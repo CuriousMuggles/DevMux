@@ -9,6 +9,7 @@ import zipfile
 
 from plugin_catalog import OFFICIAL_PLUGINS
 from plugin_pack import pack
+from plugin_sources import plugin_dir
 
 
 def _reuse_mijia_package(source, manifest, target, existing):
@@ -29,11 +30,10 @@ def _reuse_mijia_package(source, manifest, target, existing):
 
 
 def build_official_plugins(dist_directory):
-    root = Path(__file__).resolve().parent
     output = Path(dist_directory) / 'plugin'
     packages = []
     for identifier in OFFICIAL_PLUGINS:
-        source = root / 'plugins' / identifier
+        source = plugin_dir(identifier)
         manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
         version = manifest['version']
         if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_' for c in version):

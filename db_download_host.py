@@ -35,12 +35,32 @@ def _unique_device_finder(find, arguments):
     return unique_device
 
 
+def _stdio_stream(name, handle_id, mode):
+    """windowed EXE 的 sys.stdout 为 None，重新包装继承的管道句柄。"""
+    stream = getattr(sys, name)
+    if stream is not None:
+        stream.reconfigure(encoding='utf-8', write_through=True)
+        return stream
+    import ctypes
+    from ctypes import wintypes
+    import io
+    import msvcrt
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    handle = kernel.GetStdHandle(handle_id & 0xffffffff)
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        raise RuntimeError('下载辅助进程缺少管道句柄')
+    flags = os.O_BINARY | (os.O_RDONLY if mode == 'rb' else os.O_WRONLY)
+    return io.TextIOWrapper(os.fdopen(msvcrt.open_osfhandle(handle, flags), mode, buffering=0),
+                           encoding='utf-8', write_through=True)
+
+
 def run_host(arguments):
     # windowed EXE 的 sys.stdout 为 None，恢复继承的管道，保证原脚本连续打印。
     if os.name == 'nt':
-        from pty_host import _stdio
-        sys.stdout = _stdio('stdout', -11, 'wb')
-        sys.stderr = _stdio('stderr', -12, 'wb')
+        sys.stdout = _stdio_stream('stdout', -11, 'wb')
+        sys.stderr = _stdio_stream('stderr', -12, 'wb')
     else:
         sys.stdout.reconfigure(encoding='utf-8', write_through=True)
         sys.stderr.reconfigure(encoding='utf-8', write_through=True)

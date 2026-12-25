@@ -59,9 +59,10 @@ def worker(output):
                     wait(lambda:root.evaluate_js("typeof SerialIntegration!=='undefined' && typeof ws!=='undefined' && ws.readyState===1"))
                     import base64
                     from plugin_pack import pack
+                    from plugin_sources import plugin_dir
                     checked=[]
                     for identifier in ('usb-relay','db-flash','mijia'):
-                        package=pack(ROOT/'plugins'/identifier,runtime/(identifier+'.dmp'))
+                        package=pack(plugin_dir(identifier),runtime/(identifier+'.dmp'))
                         manager.plugins.dispatch('install',{'package':base64.b64encode(package.read_bytes()).decode()})
                         manager.plugins.dispatch('enable',{'id':identifier})
                         root.evaluate_js("window.PluginIntegration.refresh()")

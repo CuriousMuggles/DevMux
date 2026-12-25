@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from plugin_sources import plugin_dir
+sys.path.insert(0, str(plugin_dir('usb-relay')))
+sys.path.insert(0, str(plugin_dir('db-flash')))
 import relay
 from relay import relay_app
 from relay.relay_config_store import ConfigStore
@@ -196,7 +199,7 @@ class UnifiedConfigTests(unittest.TestCase):
 
     def test_actual_manager_injects_storage_and_reloads_permissions(self):
         import server
-        from tests.test_db_flash_server import EmptyWorker
+        from tests.plugin_test_support import EmptyWorker
         serial_path = self.legacy('relay-serial.json', {'remoteAllowed': True})
         self.legacy('relay-usb-relay.json', {'toolDir': 'C:/继电器', 'remoteAllowed': True})
         self.legacy('relay-db-flash.json', {'toolDir': 'C:/烧写', 'remoteAllowed': True})

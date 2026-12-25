@@ -16,7 +16,9 @@ import zipfile
 import doc_links
 from doc_links import DOCUMENTS, STALE_RUNTIME_DOCS
 from app_version import APP_VERSION
+from plugin_sources import plugin_dir
 from release_plugins import OFFICIAL_PLUGINS, build_official_plugins, catalog
+import workspace_baseline
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = 'CuriousMuggles/DevMux'
@@ -49,6 +51,67 @@ def source_hashes():
 
 def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+
+def _git_output(directory, *args):
+    result = subprocess.run(['git', *args], cwd=directory, text=True, encoding='utf-8', capture_output=True)
+    if result.returncode:
+        raise RuntimeError(f'git {" ".join(args)} 失败（{directory}）：' + result.stderr.strip())
+    return result.stdout.strip()
+
+
+def plugin_sources_info():
+    """采集四个插件仓的版本与提交证据；非 git 目录标记为不可信来源。"""
+    result = {}
+    for identifier in OFFICIAL_PLUGINS:
+        directory = plugin_dir(identifier)
+        manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8-sig'))
+        entry = {'version': manifest['version'], 'repository': None, 'commit': None, 'dirty': True}
+        if (directory / '.git').exists():
+            origin = subprocess.run(['git', 'remote', 'get-url', 'origin'], cwd=directory,
+                                    text=True, encoding='utf-8', capture_output=True)
+            repository = None
+            if not origin.returncode:
+                name = origin.stdout.strip().rstrip('/').rsplit('/', 1)[-1]
+                repository = name[:-4] if name.endswith('.git') else name
+            entry['repository'] = repository or ('devmux-plugin-' + identifier)
+            entry['commit'] = _git_output(directory, 'rev-parse', 'HEAD')
+            entry['dirty'] = bool(_git_output(directory, 'status', '--porcelain', '--untracked-files=all'))
+        result[identifier] = entry
+    return result
+
+
+def baseline_info():
+    """当前工作区 manifest 仓信息；不在工作区且无锁文件时返回 None。"""
+    try:
+        workspace = workspace_baseline.load_workspace(ROOT)
+    except (workspace_baseline.BaselineError, RuntimeError, OSError):
+        return None
+    repository = 'devmux-manifest'
+    kind = workspace.get('kind')
+    url = ''
+    if kind == 'baseline':
+        state = workspace['root'] / '.baseline' / 'state.json'
+        if state.is_file():
+            try:
+                url = json.loads(state.read_text(encoding='utf-8')).get('url') or ''
+            except ValueError:
+                url = ''
+    elif kind == 'lock':
+        url = (workspace.get('lock') or {}).get('manifestUrl') or ''
+    if url:
+        name = url.rstrip('/').rsplit('/', 1)[-1]
+        repository = name[:-4] if name.endswith('.git') else (name or repository)
+    return {'manifest': repository, 'commit': workspace.get('commit')}
+
+
+def release_workspace():
+    """正式发布前校验工作区：每仓 HEAD 等于 manifest 固定 SHA 且工作树干净。"""
+    workspace = workspace_baseline.load_workspace(ROOT)
+    workspace_baseline.verify_workspace(ROOT, workspace)
+    if not workspace.get('commit'):
+        raise workspace_baseline.BaselineError('无法读取 manifest 仓提交，工作区基线不完整')
+    return workspace
 
 
 def exe_version(path):
@@ -254,8 +317,10 @@ def build_plugins_only(output, tag, commit, stamp):
     stage = output / 'delivery'
     stage.mkdir()
     build_official_plugins(stage)
+    baseline = baseline_info()
     info = dict(kind='plugins', version=APP_VERSION, tag=tag, commit=commit, dirty=False,
                 status='release', builtAt=stamp, assetTag=release_tagname(),
+                pluginSources=plugin_sources_info(), baseline=baseline,
                 provenance='Plugin-only release: main program binary unchanged; only official plugin packages are rebuilt')
     write_json(output / 'BUILD-INFO.json', info)
     manifest = build_manifest(info, stage / 'plugin')
@@ -282,9 +347,11 @@ def main():
     if options.release:
         if dirty:
             raise RuntimeError('Formal release requires a clean committed worktree')
-        tag, kind = resolve_release_tag(git('tag', '--points-at', commit).splitlines())
+        workspace = release_workspace()
+        tag, kind = resolve_release_tag(workspace_baseline.tags_at(workspace, workspace['commit']))
         if not tag:
-            raise RuntimeError(f'HEAD 需指向 v{APP_VERSION}（整包发布）或 v{APP_VERSION}-plugin.<n>（仅插件发布）')
+            raise RuntimeError(
+                f'manifest 仓当前提交需带有 v{APP_VERSION}（整包发布）或 v{APP_VERSION}-plugin.<n>（仅插件发布）tag')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     output = ROOT / 'dist' / 'releases' / (tag.lstrip('v') + '-' + stamp)
     if kind == 'plugins':
@@ -309,6 +376,7 @@ def main():
                 status='release' if options.release else 'candidate', builtAt=stamp,
                 platform=platform.platform(), python=sys.version, command=command,
                 platformToolsSha256=platform_tools,
+                pluginSources=plugin_sources_info(), baseline=baseline_info(),
                 sourceSha256=before, environmentSha256=digest(output / 'build-environment.txt'),
                 buildLogSha256=digest(output / 'build.log'),
                 provenance='Locally recorded source and build evidence; not a signed reproducibility proof')

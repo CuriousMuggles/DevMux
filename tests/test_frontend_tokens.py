@@ -23,7 +23,7 @@ TOKENS_PATH = ROOT / 'renderer' / 'tokens.json'
 STYLE_PATH = ROOT / 'renderer' / 'style.css'
 UI_PATH = ROOT / 'plugin_sdk' / 'ui.css'
 TOOL = ROOT / 'tools' / 'frontend_tokens.py'
-CSS_GLOBS = ('renderer/*.css', 'plugin_sdk/*.css', 'plugins/*/*.css')
+CSS_GLOBS = ('renderer/*.css', 'plugin_sdk/*.css')
 
 # HEAD 版本两份 :root 里的变量名并集；生成后必须全部仍然存在（插件契约只增不减）
 LEGACY_VARS = {
@@ -42,11 +42,17 @@ ALLOWED_WEIGHT = {'400', '600'}
 
 
 def _css_files():
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from plugin_sources import all_plugin_dirs
     files = []
     for pattern in CSS_GLOBS:
         files += sorted(ROOT.glob(pattern))
+    for directory in all_plugin_dirs().values():
+        files += sorted(directory.glob('*.css'))
     # 米家 1.0.3 沿用已交付样式，仍由 SDK 编译和插件界面测试验证。
-    return [path for path in files if path.parent != ROOT / 'plugins/mijia']
+    mijia = all_plugin_dirs()['mijia']
+    return [path for path in files if path.parent != mijia]
 
 
 def _root_vars(text):

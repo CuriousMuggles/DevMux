@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tests.test_relay_row_layout import _edge_executable, _free_port, _start_edge
+from plugin_sources import plugin_dir
 
 
 def run_for(identifier):
@@ -36,10 +37,10 @@ def run_for(identifier):
                 from plugin_pack import pack
                 import zipfile
                 with tempfile.TemporaryDirectory() as package_temp:
-                    package=pack(Path(__file__).resolve().parents[1]/'plugins'/identifier,Path(package_temp)/'frontend.dmp')
+                    package=pack(plugin_dir(identifier),Path(package_temp)/'frontend.dmp')
                     with zipfile.ZipFile(package) as archive:
                         page=archive.read('index.html').decode('utf-8')
-                manifest = json.loads((Path(__file__).resolve().parents[1] / 'plugins' / identifier / 'manifest.json').read_text(encoding='utf-8-sig'))
+                manifest = json.loads((plugin_dir(identifier) / 'manifest.json').read_text(encoding='utf-8-sig'))
                 manifest['enabled'] = True
                 evaluate("window.pluginFixture=" + json.dumps(manifest) + ";window.pluginPage=" + json.dumps(page))
                 evaluate("""callWS=async(type,payload)=>{

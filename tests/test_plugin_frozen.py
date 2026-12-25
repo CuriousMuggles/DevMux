@@ -8,6 +8,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from plugin_pack import pack
 from plugin_store import PluginStore
+from plugin_sources import plugin_dir
 
 def run():
     root=Path(__file__).resolve().parents[1]
@@ -26,7 +27,7 @@ def run():
     with tempfile.TemporaryDirectory() as temp:
         store=PluginStore(Path(temp)/'installed')
         for identifier,action in [('usb-relay','config'),('db-flash','config'),('mijia','status'),('example','echo'),('ebpf','asset')]:
-            package=pack(root/'plugins'/identifier,Path(temp)/(identifier+'.dmp'))
+            package=pack(plugin_dir(identifier),Path(temp)/(identifier+'.dmp'))
             manifest=store.install(package)
             if identifier=='mijia':
                 assert set(manifest.get('localActions',[]))=={'status','snapshot','read-switch','set-switch'}

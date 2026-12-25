@@ -75,8 +75,14 @@ def run():
           'var(--success)' in plugins and 'var(--success)' in (R / 'style.css').read_text(encoding='utf-8'))
 
     # 4) 等宽字体栈只有 token（不允许再出现裸 monospace）
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from plugin_sources import all_plugin_dirs
+    plugin_css = []
+    for directory in all_plugin_dirs().values():
+        plugin_css += sorted(directory.glob('*.css'))
     bad_stacks = []
-    for path in sorted(R.glob('*.css')) + sorted((ROOT / 'plugins').glob('*/*.css')):
+    for path in sorted(R.glob('*.css')) + plugin_css:
         text = css_without_tokens(path)
         for value in re.findall(r'font-family:\s*([^;}]+)', text):
             value = value.strip()

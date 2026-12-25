@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-build.txt
+      - name: Prepare Android platform-tools
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\platform-tools.zip"
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\android" -Force
+          "ADB_BUNDLE_DIR=$env:RUNNER_TEMP\android\platform-tools" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$env:RUNNER_TEMP\android\platform-tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Fetch pinned official plugins
+        run: python tools/fetch_plugins.py --manifest
+      - name: Build candidate package
+        run: python release_bundle.py
+      - name: Show build log on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Get-ChildItem dist\releases -Recurse -Filter build.log -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime | Select-Object -Last 1
+          if ($log) { Get-Content -LiteralPath $log.FullName -Tail 120 } else { Write-Output '未找到 build.log' }
+      - name: Run full cross-repo gate
+        run: python tools/workspace_gate.py

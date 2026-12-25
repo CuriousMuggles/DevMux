@@ -1,3 +1,7 @@
 -r requirements.txt
 # PyInstaller 的版本会改变打包脚本行为与产物结构，必须与发布时一致。
 pyinstaller==6.21.0
+# hooks-contrib 2026.11 与当前 build.spec 的 distutils 排除冲突，钉住已验证版本。
+pyinstaller-hooks-contrib==2026.6
+# setuptools 60+ 会向 distutils 注入别名并与 build.spec 的 distutils 排除冲突，钉住已验证的 58.1.0。
+setuptools==58.1.0

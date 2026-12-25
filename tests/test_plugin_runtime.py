@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from plugin_manager import PluginManager
 from plugin_pack import pack
+from plugin_sources import plugin_dir
 
 class RuntimeTest(unittest.TestCase):
     def test_restart_restores_enabled_but_preserves_disabled_and_uninstalled(self):
@@ -88,7 +89,7 @@ class RuntimeTest(unittest.TestCase):
 
     def test_relay_package_config_and_shutdown(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
-            package = pack(Path(__file__).resolve().parents[1] / 'plugins/usb-relay', Path(temp) / 'relay.dmp')
+            package = pack(plugin_dir('usb-relay'), Path(temp) / 'relay.dmp')
             manager = PluginManager(Path(temp) / 'installed')
             resources.callback(manager.close)
             manager.dispatch('install', {'package':base64.b64encode(package.read_bytes()).decode()})
@@ -115,7 +116,7 @@ class RuntimeTest(unittest.TestCase):
     def test_db_and_mijia_packages_start_without_builtin_services(self):
         for identifier, action in [('db-flash', 'config'), ('mijia', 'status')]:
             with self.subTest(plugin=identifier), tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
-                package = pack(Path(__file__).resolve().parents[1] / 'plugins' / identifier, Path(temp) / 'plugin.dmp')
+                package = pack(plugin_dir(identifier), Path(temp) / 'plugin.dmp')
                 manager = PluginManager(Path(temp) / 'installed')
                 resources.callback(manager.close)
                 manager.dispatch('install', {'package':base64.b64encode(package.read_bytes()).decode()})
@@ -132,7 +133,7 @@ class RuntimeTest(unittest.TestCase):
             manager=PluginManager(Path(temp)/'installed',registry)
             resources.callback(manager.close)
             for identifier,tool in [('usb-relay','relay'),('db-flash','db-flash')]:
-                package=pack(Path(__file__).resolve().parents[1]/'plugins'/identifier,Path(temp)/(identifier+'.dmp'))
+                package=pack(plugin_dir(identifier),Path(temp)/(identifier+'.dmp'))
                 manager.dispatch('install',{'package':base64.b64encode(package.read_bytes()).decode()})
                 self.assertNotIn(tool,registry.services)
                 manager.dispatch('enable',{'id':identifier})
@@ -152,7 +153,7 @@ class RuntimeTest(unittest.TestCase):
             manager = PluginManager(Path(temp) / 'installed', registry)
             registry.plugin_manager = manager
             resources.callback(manager.close)
-            package = pack(Path(__file__).resolve().parents[1] / 'plugins/usb-relay', Path(temp) / 'relay.dmp')
+            package = pack(plugin_dir('usb-relay'), Path(temp) / 'relay.dmp')
             manager.dispatch('install', {'package':base64.b64encode(package.read_bytes()).decode()})
             with self.assertRaises(PermissionError):
                 registry.call('__plugin_catalog__', 'list', remote=True, authorize=lambda: '')

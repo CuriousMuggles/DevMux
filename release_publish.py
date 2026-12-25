@@ -31,8 +31,12 @@ import urllib.request
 from pathlib import Path
 
 import doc_links
+import workspace_baseline
+from plugin_sources import plugin_dir
 
 ROOT = Path(__file__).resolve().parent
+GITHUB_REMOTE_BASE = 'https://github.com/CuriousMuggles/'
+GITEE_REMOTE_BASE = 'https://gitee.com/liudaiyang/'
 REPOSITORY = 'CuriousMuggles/DevMux'
 GITEE_REPOSITORY = 'liudaiyang/DevMux'
 GITEE_API = 'https://gitee.com/api/v5/repos/' + GITEE_REPOSITORY
@@ -42,8 +46,8 @@ REMOTES = ('origin', 'gitee')
 NOTES = ROOT / doc_links.source_of('发布说明.md')
 
 
-def run(command, capture=False):
-    result = subprocess.run(command, cwd=ROOT, text=True, encoding='utf-8',
+def run(command, capture=False, cwd=None):
+    result = subprocess.run(command, cwd=cwd or ROOT, text=True, encoding='utf-8',
                             capture_output=capture)
     if result.returncode:
         detail = (result.stderr or result.stdout or '').strip()
@@ -124,6 +128,11 @@ def verify(directory):
     head = git('rev-parse', 'HEAD', capture=True)
     if info.get('commit') != head:
         raise RuntimeError(f"交付目录提交 {info.get('commit')} 与当前 HEAD {head} 不一致")
+    workspace = workspace_baseline.load_workspace(ROOT)
+    workspace_baseline.verify_workspace(ROOT, workspace)
+    baseline = info.get('baseline') or {}
+    if not baseline.get('commit') or baseline['commit'] != workspace.get('commit'):
+        raise RuntimeError('BUILD-INFO 的 baseline 与当前工作区 manifest 提交不一致')
     kind = info.get('kind') or 'app'
     tag = str(info.get('tag') or 'v' + version)
     if kind == 'plugins':
@@ -131,8 +140,17 @@ def verify(directory):
             raise RuntimeError(f'仅插件发布的 tag 应为 v{version}-plugin.<n>，实际为 {tag}')
     elif kind != 'app' or tag != 'v' + version:
         raise RuntimeError(f'无法识别的发布类型或 tag：kind={kind} tag={tag}')
-    if git('rev-parse', tag + '^{commit}', capture=True) != head:
-        raise RuntimeError(f'{tag} 未指向当前 HEAD {head}')
+    if tag not in workspace_baseline.tags_at(workspace, workspace['commit']):
+        raise RuntimeError(f'{tag} 未指向 manifest 仓当前提交 {workspace["commit"]}')
+    project_revisions = {project['path']: project['revision'] for project in workspace['projects']}
+    plugin_sources = info.get('pluginSources') or {}
+    for identifier, entry in plugin_sources.items():
+        directory_path = plugin_dir(identifier)
+        relative = directory_path.relative_to(workspace['root']).as_posix()
+        if entry.get('dirty') or not entry.get('commit'):
+            raise RuntimeError(f'{identifier} 源码来源不可信（dirty 或无提交）')
+        if entry['commit'] != project_revisions.get(relative):
+            raise RuntimeError(f'{identifier} 提交 {entry["commit"]} 与 manifest 固定值不一致')
     manifest = json.loads((directory / 'latest.json').read_text(encoding='utf-8'))
     if manifest.get('version') != version or manifest.get('status') != 'release' \
             or manifest.get('tag') != tag:
@@ -248,6 +266,29 @@ def publish_gitee(tag, version, paths, kind='app', plugins=None):
     return True
 
 
+def push_workspace(workspace, tag, remotes):
+    """推送 manifest 仓 tag 与 master、各插件仓 master 到双远端。"""
+    commit = workspace['commit']
+    manifest_git = workspace['manifestGit']
+    for remote in remotes:
+        base = GITHUB_REMOTE_BASE if remote == 'origin' else GITEE_REMOTE_BASE
+        print(f'推送 manifest 仓 {remote}: master {tag}')
+        refs = [f'{commit}:refs/heads/master']
+        has_tag = subprocess.run(['git', '--git-dir', str(manifest_git), 'rev-parse', '--verify', '--quiet',
+                                  f'refs/tags/{tag}'], cwd=ROOT, capture_output=True).returncode == 0
+        refs.append(f'refs/tags/{tag}:refs/tags/{tag}' if has_tag else f'{commit}:refs/tags/{tag}')
+        run(['git', '--git-dir', str(manifest_git), 'push', base + 'devmux-manifest.git', *refs])
+        for project in workspace['projects']:
+            if project['path'] == workspace.get('main'):
+                continue
+            name = project['url'].rstrip('/').rsplit('/', 1)[-1]
+            if name.endswith('.git'):
+                name = name[:-4]
+            print(f'推送 {name} {remote}: master')
+            run(['git', 'push', base + name + '.git', f"{project['revision']}:refs/heads/master"],
+                cwd=workspace['root'] / project['path'])
+
+
 def main():
     parser = argparse.ArgumentParser(description='一键发布：推送双远端并上传 GitHub / Gitee 发行版资产')
     parser.add_argument('--dir', default=None, help='交付目录，默认取 dist/releases 最新的正式目录')
@@ -266,9 +307,11 @@ def main():
         print('dry-run：校验通过，未推送、未上传')
         return 0
 
-    for remote in (item.strip() for item in options.remotes.split(',') if item.strip()):
-        print(f'推送 {remote}: master {tag}')
-        git('push', remote, 'master', tag)
+    remotes = [item.strip() for item in options.remotes.split(',') if item.strip()]
+    for remote in remotes:
+        print(f'推送 {remote}: master')
+        git('push', remote, 'master')
+    push_workspace(workspace_baseline.load_workspace(ROOT), tag, remotes)
     print('创建/补齐 Release 并上传资产')
     upload(tag, version, paths, kind, plugins)
     verify_uploaded(tag, paths)

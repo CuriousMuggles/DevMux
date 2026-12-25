@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from plugin_assets import build_frontend, token_names, token_style  # noqa: E402
+from plugin_sources import plugin_dir  # noqa: E402
 
 DOC = ROOT / 'docs/用户/开发者说明.md'
 OFFICIAL = ('usb-relay', 'db-flash', 'mijia', 'ebpf', 'example')
@@ -106,7 +107,7 @@ def check_inlining():
     sdk_js = (ROOT / 'plugin_sdk/sdk.js').read_text(encoding='utf-8-sig')
     ok = True
     for identifier in OFFICIAL:
-        html = build_frontend(ROOT / 'plugins' / identifier, 'index.html')
+        html = build_frontend(plugin_dir(identifier), 'index.html')
         left = re.findall(r'(?:src|href)="(?!data:)([^"]+)"', html)
         has_ui = ui_css in html
         has_sdk = sdk_js in html

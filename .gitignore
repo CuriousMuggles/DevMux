@@ -58,6 +58,14 @@ docs/runs/
 devmux-data/
 .worktrees/
 
+# 官方插件源码位于独立仓库，由 repo / tools/sync_baseline.py 同步到工作区 plugins/ 目录，
+# 单仓模式由 tools/fetch_plugins.py 按 plugins.lock.json 拉取到 .plugins/ 缓存。
+/plugins/usb-relay/
+/plugins/db-flash/
+/plugins/mijia/
+/plugins/ebpf/
+/.plugins/
+
 # 测试起真实窗口 / 假设备时落下的临时目录（正常应在系统临时目录，跑错 cwd 时留在仓库内）
 DevMux-ui-computer-*/
 adb-agent-test-*/

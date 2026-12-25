@@ -11,7 +11,7 @@ from urllib.parse import urlsplit, parse_qs
 
 from plugin_assets import build_frontend, local_path
 from plugin_store import PluginStore, ID
-from plugin_pack import pack
+from plugin_pack import pack, pack_spec
 from plugin_process import PluginProcess
 from plugin_manager import PluginService
 from extension_tools import ExtensionTools
@@ -76,6 +76,7 @@ def check(source):
     try:manifest=json.loads((source/'manifest.json').read_text(encoding='utf-8-sig'))
     except (OSError,ValueError) as error:raise ValueError('无法读取 manifest.json: '+str(error)) from error
     PluginStore.validate(manifest)
+    pack_spec(source, manifest)
     for path in source.rglob('*'):
         if path.is_symlink():raise ValueError('插件源不能包含符号链接: '+str(path))
     backend=local_path(source,manifest['backend'])

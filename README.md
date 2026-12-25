@@ -58,13 +58,16 @@ python server.py
 ```powershell
 python -m pip install -r requirements-build.txt
 python -m pip install -r requirements-mijia.txt   # build.spec 会强制检查米家依赖
+python tools/fetch_plugins.py --manifest          # 单仓克隆：按 plugins.lock.json 拉取锁定官方插件
 # ADB_BUNDLE_DIR 指向完整 Android platform-tools，须含 adb.exe、fastboot.exe、
 # mke2fs.exe、mke2fs.conf 及 AdbWinApi.dll 等配套 DLL，缺任一 build.spec 会报错
 $env:ADB_BUNDLE_DIR = "C:\tool\platform-tools"
 python -m PyInstaller build.spec --clean --noconfirm
 python release_bundle.py --release      # 生成 dist/releases/<版本-时间>/ 交付目录
-python tests/run_all.py                 # 全量验证
+python tools/workspace_gate.py          # 跨仓全量验证（主仓 + 四个插件仓）
 ```
+
+四个官方插件已拆分为独立仓库，主仓 `plugins.lock.json` 通过 `devmux-manifest` 基线锁定插件提交；只克隆本仓后首次构建或测试会自动把锁定插件拉到 `.plugins/`，无需手工同步工作区。需要同时修改主仓与插件仓时可用 `repo` / `tools/sync_baseline.py` 建立工作区，或设置 `DEVMUX_PLUGINS_ROOT` 指向插件目录。官方插件仓库各自带 `devmux.json` 与 `tools/dev.py`，单仓克隆后可执行 `python tools/dev.py ci` 完成校验、打包与测试；本仓与四个插件仓均提供 GitHub Actions CI。
 
 正式版产物为 `dist\DevMux.exe`，官方插件由 `release_plugins.py` 生成到 `dist/plugin/`，交付文档同步到 `dist/`。完整的发布门槛、证据要求与验收清单在源码仓库的 `docs/internal/流程/发布流程.md`（不随发布包分发）。
 

@@ -25,7 +25,8 @@ def run() -> bool:
     # db_download_host 有两份：根目录版打进冻结包，插件目录版供 db-flash 运行时调用。
     # 两份必须逐字节一致，否则同一次下载在两个入口会走出不同行为。
     bundled = ROOT / 'db_download_host.py'
-    plugin_copy = ROOT / 'plugins' / 'db-flash' / 'db_download_host.py'
+    from plugin_sources import plugin_dir
+    plugin_copy = plugin_dir('db-flash') / 'db_download_host.py'
     checks.append(('db_download_host 两份副本均存在',
                    bundled.is_file() and plugin_copy.is_file()))
     checks.append(('db_download_host 两份副本内容一致',
